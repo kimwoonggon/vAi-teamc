@@ -24,7 +24,7 @@ CONFIG = {
     "title": "VLA-JEPA",
     "depends": [
         "models/experimental/vla_jepa",
-        "models/experimental/gr00t17",
+        "models/production/gr00t17",
         "models/common.h",
         "vai",
         "external/eva",

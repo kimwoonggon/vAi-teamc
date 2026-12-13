@@ -32,7 +32,7 @@
 
 using namespace vai;
 namespace jepa = model::experimental::vla_jepa;
-namespace gr00t = model::experimental::gr00t17::group;
+namespace gr00t = model::experimental::vla_jepa::group;   // GR00T N1.7 groups, kept in this port (groups/)
 
 
 namespace {

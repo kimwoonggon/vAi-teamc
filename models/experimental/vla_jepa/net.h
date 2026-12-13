@@ -8,9 +8,9 @@
 #define EXPERIMENTAL_VLA_JEPA_NET_H
 
 #include "groups/decoder.h"
-#include "models/experimental/gr00t17/groups/action-dit.h"
-#include "models/experimental/gr00t17/groups/action-encoder.h"
-#include "models/experimental/gr00t17/groups/vision-encoder.h"
+#include "groups/action-dit.h"
+#include "groups/action-encoder.h"
+#include "groups/vision-encoder.h"
 #include "vai/groups/feed-forward.h"
 #include "vai/nodes/concat.h"
 #include "vai/nodes/cyclic-table-reader.h"
@@ -32,7 +32,7 @@
 
 namespace model::experimental::vla_jepa {
 
-namespace gr00t = model::experimental::gr00t17::group;
+namespace gr00t = model::experimental::vla_jepa::group;   // GR00T N1.7 groups, kept in this port (groups/)
 
 
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -236,7 +236,6 @@ struct Net : public vai::NeuralNet
     , velocityHead({
           .inDim = modelCfg.hiddenDim,
           .outDim = modelCfg.actionDim,
-          .acceptResidual = true,
           .scalarScale = 1.0f / runtimeCfg.denoiseSteps,   // Euler: x + dt * v
       })
     {
@@ -252,7 +251,7 @@ struct Net : public vai::NeuralNet
 
         // clang-format off
         input("inTokenIds") - embedding -   "in0"/imageCopy;
-        input("inImages") - visionEncoder - "in1"/imageCopy;
+        input("inImages") - visionEncoder - "src"/imageCopy;
         imageCopy - decoder - condRows;
 
         for (size_t j = 0; j < modelCfg.deepstack.size(); ++j)

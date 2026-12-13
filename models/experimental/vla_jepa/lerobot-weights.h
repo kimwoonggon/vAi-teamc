@@ -232,7 +232,7 @@ inline void loadWeights(Net& net, const vai::Checkpoint& ckpt)
         }
 
         // The merger's norm normalizes each patch before the regroup: the ViT's closing norm.
-        loadLayerNorm(vision.encoder.finalNorm, root + "merger.norm");
+        loadLayerNorm(*vision.encoder.finalNorm, root + "merger.norm");
         loadLin(vision.connector.projector.fc1, root + "merger.linear_fc1");
         loadLin(vision.connector.projector.fc2, root + "merger.linear_fc2");
 
