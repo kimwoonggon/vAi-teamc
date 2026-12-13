@@ -165,6 +165,81 @@ inline std::vector<float> stepTable(const Net& net, const vai::Checkpoint& ckpt)
 
 
 /////////////////////////////////////////////////////////////////////////////////////////
+// Vision tower - the ViT, its merger and the DeepStack mergers, at wDt (norms at Fp32).
+// loadWeights calls it for Net; test-vla_jepa-vision for a VisionEncoder on its own.
+/////////////////////////////////////////////////////////////////////////////////////////
+inline void loadVisionWeights(
+    group::VisionEncoder& vision, const ModelConfig& modelCfg, const vai::Checkpoint& ckpt, vai::Dtype wDt)
+{
+    const vai::Dtype normDt = vai::Dtype::Fp32;
+    auto loadLin = [&](auto& lin, const std::string& prefix) {
+        lin["weight"] = vai::Tensor(ckpt[prefix + ".weight"], wDt);
+        lin["bias"] = vai::Tensor(ckpt[prefix + ".bias"], wDt);
+    };
+    auto loadLayerNorm = [&](auto& ln, const std::string& prefix) {
+        ln["scale"] = vai::Tensor(ckpt[prefix + ".weight"], normDt);
+        ln["shift"] = vai::Tensor(ckpt[prefix + ".bias"], normDt);
+    };
+
+    const vai::TransformerConfig& cfg = modelCfg.vision;
+    const std::string root = "model.qwen.model.model.visual.";
+
+    const uint32_t D = cfg.embedDim;
+    const uint32_t PP = modelCfg.patchSize * modelCfg.patchSize;
+    const uint32_t C = vision.patchEmbed.K / PP;
+
+    // The patch projection is a Conv3d over two frames, [D, C, 2, P, P]. An image
+    // is its own frame twice, so the two temporal taps sum to one [D, C * P * P]
+    // kernel, whose rows carry the (c, kh, kw) order a patch row does.
+    {
+        const vai::Tensor proj(ckpt[root + "patch_embed.proj.weight"], vai::Dtype::Fp32);
+        const float* w = static_cast<const float*>(proj.hostData());
+
+        std::vector<float> kernel(size_t(D) * C * PP);
+        for (uint32_t o = 0; o < D; ++o)
+            for (uint32_t c = 0; c < C; ++c)
+                for (uint32_t k = 0; k < PP; ++k)
+                {
+                    const size_t frame0 = ((size_t(o) * C + c) * 2) * PP + k;
+                    kernel[(size_t(o) * C + c) * PP + k] = w[frame0] + w[frame0 + PP];
+                }
+        vision.patchEmbed.project["weight"] = vai::Tensor({ D, C * PP }, wDt).setFloats(std::move(kernel));
+    }
+    vision.patchEmbed.project["bias"] = vai::Tensor(ckpt[root + "patch_embed.proj.bias"], wDt);
+    vision.posEmbed["table"] = vai::Tensor(ckpt[root + "pos_embed.weight"], wDt);
+
+    for (uint32_t i = 0; i < cfg.nBlocks; ++i)
+    {
+        const std::string prefix = root + "blocks." + std::to_string(i) + ".";
+        auto& block = vision.encoder.blocks[i];
+
+        loadLayerNorm(block.norm1, prefix + "norm1");
+        loadLayerNorm(block.norm2, prefix + "norm2");
+        loadLin(block.mhAttn.projQKV, prefix + "attn.qkv");
+        loadLin(block.mhAttn.projOut, prefix + "attn.proj");
+        loadLin(block.ffn.fc1, prefix + "mlp.linear_fc1");
+        loadLin(block.ffn.fc2, prefix + "mlp.linear_fc2");
+    }
+
+    // The merger's norm normalizes each patch before the regroup: the ViT's closing norm.
+    loadLayerNorm(*vision.encoder.finalNorm, root + "merger.norm");
+    loadLin(vision.connector.projector.fc1, root + "merger.linear_fc1");
+    loadLin(vision.connector.projector.fc2, root + "merger.linear_fc2");
+
+    for (size_t j = 0; j < vision.deepConnectors.size(); ++j)
+    {
+        const std::string prefix = root + "deepstack_merger_list." + std::to_string(j) + ".";
+        auto& connector = vision.deepConnectors[j];
+
+        if (connector.tokenNorm)
+            loadLayerNorm(*connector.tokenNorm, prefix + "norm");
+        loadLin(connector.projector.fc1, prefix + "linear_fc1");
+        loadLin(connector.projector.fc2, prefix + "linear_fc2");
+    }
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////
 // Weight loading - maps the LeRobot safetensors key names to model members
 /////////////////////////////////////////////////////////////////////////////////////////
 inline void loadWeights(Net& net, const vai::Checkpoint& ckpt)
@@ -182,71 +257,10 @@ inline void loadWeights(Net& net, const vai::Checkpoint& ckpt)
     auto loadLinNoBias = [&](auto& lin, const std::string& prefix) {
         lin["weight"] = vai::Tensor(ckpt[prefix + ".weight"], wDt);
     };
-    auto loadLayerNorm = [&](auto& ln, const std::string& prefix) {
-        ln["scale"] = vai::Tensor(ckpt[prefix + ".weight"], normDt);
-        ln["shift"] = vai::Tensor(ckpt[prefix + ".bias"], normDt);
-    };
     auto loadRMSNorm = [&](auto& rn, const std::string& wKey) { rn["scale"] = vai::Tensor(ckpt[wKey], normDt); };
 
     // Vision tower
-    {
-        const vai::TransformerConfig& cfg = modelCfg.vision;
-        auto& vision = net.visionEncoder;
-        const std::string root = "model.qwen.model.model.visual.";
-
-        const uint32_t D = cfg.embedDim;
-        const uint32_t PP = modelCfg.patchSize * modelCfg.patchSize;
-        const uint32_t C = vision.patchEmbed.K / PP;
-
-        // The patch projection is a Conv3d over two frames, [D, C, 2, P, P]. An image
-        // is its own frame twice, so the two temporal taps sum to one [D, C * P * P]
-        // kernel, whose rows carry the (c, kh, kw) order a patch row does.
-        {
-            const vai::Tensor proj(ckpt[root + "patch_embed.proj.weight"], vai::Dtype::Fp32);
-            const float* w = static_cast<const float*>(proj.hostData());
-
-            std::vector<float> kernel(size_t(D) * C * PP);
-            for (uint32_t o = 0; o < D; ++o)
-                for (uint32_t c = 0; c < C; ++c)
-                    for (uint32_t k = 0; k < PP; ++k)
-                    {
-                        const size_t frame0 = ((size_t(o) * C + c) * 2) * PP + k;
-                        kernel[(size_t(o) * C + c) * PP + k] = w[frame0] + w[frame0 + PP];
-                    }
-            vision.patchEmbed.project["weight"] = vai::Tensor({ D, C * PP }, wDt).setFloats(std::move(kernel));
-        }
-        vision.patchEmbed.project["bias"] = vai::Tensor(ckpt[root + "patch_embed.proj.bias"], wDt);
-        vision.posEmbed["table"] = vai::Tensor(ckpt[root + "pos_embed.weight"], wDt);
-
-        for (uint32_t i = 0; i < cfg.nBlocks; ++i)
-        {
-            const std::string prefix = root + "blocks." + std::to_string(i) + ".";
-            auto& block = vision.encoder.blocks[i];
-
-            loadLayerNorm(block.norm1, prefix + "norm1");
-            loadLayerNorm(block.norm2, prefix + "norm2");
-            loadLin(block.mhAttn.projQKV, prefix + "attn.qkv");
-            loadLin(block.mhAttn.projOut, prefix + "attn.proj");
-            loadLin(block.ffn.fc1, prefix + "mlp.linear_fc1");
-            loadLin(block.ffn.fc2, prefix + "mlp.linear_fc2");
-        }
-
-        // The merger's norm normalizes each patch before the regroup: the ViT's closing norm.
-        loadLayerNorm(*vision.encoder.finalNorm, root + "merger.norm");
-        loadLin(vision.connector.projector.fc1, root + "merger.linear_fc1");
-        loadLin(vision.connector.projector.fc2, root + "merger.linear_fc2");
-
-        for (size_t j = 0; j < vision.deepConnectors.size(); ++j)
-        {
-            const std::string prefix = root + "deepstack_merger_list." + std::to_string(j) + ".";
-            auto& connector = vision.deepConnectors[j];
-
-            if (connector.tokenNorm)
-                loadLayerNorm(*connector.tokenNorm, prefix + "norm");
-            loadLin(connector.projector.fc1, prefix + "linear_fc1");
-            loadLin(connector.projector.fc2, prefix + "linear_fc2");
-        }
-    }
+    loadVisionWeights(net.visionEncoder, modelCfg, ckpt, wDt);
 
     // Language tower, all its blocks; its final norm and lm_head stay unread.
     {
