@@ -9,8 +9,8 @@ reference needs the environment lerobot-reference.py lists (LeRobot >= 0.7.1 wit
 vla_jepa extra); it downloads lerobot/VLA-JEPA-LIBERO from Hugging Face and runs LeRobot's
 policy, pre- and post-processor in FP32, and builds the random-weight block references.
 parity runs demo-vla_jepa --verify on every golden dump in FP16 and FP32, a corrupted-golden
-negative control, the determinism and device checks, and test-vla_jepa-blocks. See
-python/tests/model_conformance.py.
+negative control, the determinism and device checks, test-vla_jepa-blocks and
+test-vla_jepa-vision (FP16 and FP32, on the sample golden). See python/tests/model_conformance.py.
 """
 
 import sys
@@ -30,7 +30,7 @@ CONFIG = {
         "external/eva",
     ],
     "allowed_subdirs": ["groups"],
-    "targets": ["demo-vla_jepa", "test-vla_jepa-blocks"],
+    "targets": ["demo-vla_jepa", "test-vla_jepa-blocks", "test-vla_jepa-vision"],
     "demo": "demo-vla_jepa",
     "raw_args": [],
     "corrupt_golden": "sample",
@@ -107,7 +107,20 @@ CONFIG = {
             "name": "random-weight blocks (test-vla_jepa-blocks)",
             "target": "test-vla_jepa-blocks",
             "data": "{repo}/data/verify/conformance/vla_jepa/blocks",
-        }
+        },
+        # The vision encoder alone with the real weights, against the sample golden's
+        # pixels, image tokens and DeepStack taps.
+        {
+            "name": "vision encoder FP16 (test-vla_jepa-vision)",
+            "target": "test-vla_jepa-vision",
+            "data": "{repo}/data/verify/conformance/vla_jepa/sample",
+        },
+        {
+            "name": "vision encoder FP32 (test-vla_jepa-vision)",
+            "target": "test-vla_jepa-vision",
+            "args": ["--fp32"],
+            "data": "{repo}/data/verify/conformance/vla_jepa/sample",
+        },
     ],
 }
 

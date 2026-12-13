@@ -170,7 +170,7 @@ Build `Release`: the host-side preprocessing and weight conversion are slow in a
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target demo-vla_jepa test-vla_jepa-blocks
+cmake --build build --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
 ./build/bin/demo-vla_jepa
 ```
 
@@ -182,7 +182,7 @@ From a *Developer PowerShell for VS 2022* with the Vulkan SDK installed (`VULKAN
 
 ```powershell
 cmake -S . -B build -G "Ninja Multi-Config"
-cmake --build build --config Release --target demo-vla_jepa test-vla_jepa-blocks
+cmake --build build --config Release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
 .\build\bin\Release\demo-vla_jepa.exe
 python models\experimental\vla_jepa\prepare-assets.py   # before the first run
 ```
@@ -191,7 +191,7 @@ python models\experimental\vla_jepa\prepare-assets.py   # before the first run
 
 ```bash
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release --target demo-vla_jepa test-vla_jepa-blocks
+cmake --build build-release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
 VK_ICD_FILENAMES=/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json ./build-release/bin/demo-vla_jepa
 ```
 
@@ -229,6 +229,7 @@ The loader converts the BF16 checkpoint tensor by tensor on the host, so host RA
 
 [`lerobot-reference.py`](../../../models/experimental/vla_jepa/lerobot-reference.py) runs LeRobot's own policy, pre- and post-processor and sampler in FP32 on the CPU (BF16 autocast off) and writes the inputs and every stage's output to a folder. `--verify` compares vAi with it and exits with 1 on a mismatch.
 [`block-test-reference.py`](../../../models/experimental/vla_jepa/block-test-reference.py) and `test-vla_jepa-blocks` check one cross-attention DiT block, one self-attention DiT block, one Qwen3-VL decoder block (FP32 and FP16) and the host step table against PyTorch with random weights.
+`test-vla_jepa-vision` runs the Qwen3-VL vision encoder alone with the real weights and compares its image tokens and DeepStack taps with `lerobot-reference.py`'s output, for both images together and for image 0 alone. Only the vision weights load, so it fits in FP32 where the whole model does not.
 
 ```bash
 pip install "lerobot[vla_jepa]"   # LeRobot >= 0.7.1
@@ -238,6 +239,8 @@ python models/experimental/vla_jepa/block-test-reference.py --out vla_jepa-block
 ./build/bin/demo-vla_jepa --verify vla_jepa-reference           # FP16
 ./build/bin/demo-vla_jepa --verify vla_jepa-reference --fp32    # FP32
 ./build/bin/test-vla_jepa-blocks vla_jepa-blocks
+./build/bin/test-vla_jepa-vision vla_jepa-reference             # FP16
+./build/bin/test-vla_jepa-vision vla_jepa-reference --fp32      # FP32
 ```
 
 The checks and tolerances are in [`verify.h`](../../../models/experimental/vla_jepa/verify.h).

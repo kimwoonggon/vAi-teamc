@@ -16,3 +16,10 @@ add_executable(test-vla_jepa-blocks
     block-test.cpp
 )
 add_dependencies(test-vla_jepa-blocks production-gr00t17-shaders)
+
+# test-vla_jepa-vision — the Qwen3-VL vision encoder alone with the real weights against
+# lerobot-reference.py's image tokens and DeepStack taps (2 images and 1), FP16 or FP32.
+add_executable(test-vla_jepa-vision
+    vision-test.cpp
+)
+add_dependencies(test-vla_jepa-vision production-gr00t17-shaders)

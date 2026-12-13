@@ -170,7 +170,7 @@ const jepa::Normalizer normalizer = jepa::Normalizer::load(ckpt);
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target demo-vla_jepa test-vla_jepa-blocks
+cmake --build build --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
 ./build/bin/demo-vla_jepa
 ```
 
@@ -182,7 +182,7 @@ Vulkan SDK를 설치하고(`VULKAN_SDK` 설정) *Developer PowerShell for VS 202
 
 ```powershell
 cmake -S . -B build -G "Ninja Multi-Config"
-cmake --build build --config Release --target demo-vla_jepa test-vla_jepa-blocks
+cmake --build build --config Release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
 .\build\bin\Release\demo-vla_jepa.exe
 python models\experimental\vla_jepa\prepare-assets.py   # 처음 실행하기 전에
 ```
@@ -191,7 +191,7 @@ python models\experimental\vla_jepa\prepare-assets.py   # 처음 실행하기 �
 
 ```bash
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release --target demo-vla_jepa test-vla_jepa-blocks
+cmake --build build-release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
 VK_ICD_FILENAMES=/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json ./build-release/bin/demo-vla_jepa
 ```
 
@@ -229,6 +229,7 @@ demo-vla_jepa [--fp32] [--verify dir] [--profile] [--repeats n] [--task text] [-
 
 [`lerobot-reference.py`](../../../models/experimental/vla_jepa/lerobot-reference.py)는 LeRobot의 정책, 전처리기, 후처리기, 샘플러를 그대로 CPU에서 FP32로(BF16 autocast 끔) 실행하고, 입력과 단계별 출력을 폴더에 저장합니다. `--verify`가 vAi를 이 출력과 비교하며, 어긋나면 종료 코드가 1입니다.
 [`block-test-reference.py`](../../../models/experimental/vla_jepa/block-test-reference.py)와 `test-vla_jepa-blocks`는 cross-attention DiT 블록, self-attention DiT 블록, Qwen3-VL 디코더 블록 하나씩(FP32와 FP16), 그리고 호스트 step table을 랜덤 가중치의 PyTorch와 비교합니다.
+`test-vla_jepa-vision`은 Qwen3-VL 비전 인코더만 실제 가중치로 실행해, 이미지 토큰과 DeepStack 출력을 `lerobot-reference.py`의 출력과 비교합니다. 두 이미지를 함께 넣은 경우와 이미지 0 하나만 넣은 경우를 모두 확인합니다. 비전 가중치만 읽으므로 모델 전체가 들어가지 않는 경우에도 FP32로 돌릴 수 있습니다.
 
 ```bash
 pip install "lerobot[vla_jepa]"   # LeRobot >= 0.7.1
@@ -238,6 +239,8 @@ python models/experimental/vla_jepa/block-test-reference.py --out vla_jepa-block
 ./build/bin/demo-vla_jepa --verify vla_jepa-reference           # FP16
 ./build/bin/demo-vla_jepa --verify vla_jepa-reference --fp32    # FP32
 ./build/bin/test-vla_jepa-blocks vla_jepa-blocks
+./build/bin/test-vla_jepa-vision vla_jepa-reference             # FP16
+./build/bin/test-vla_jepa-vision vla_jepa-reference --fp32      # FP32
 ```
 
 비교 항목과 허용 오차는 [`verify.h`](../../../models/experimental/vla_jepa/verify.h)에 있습니다.
