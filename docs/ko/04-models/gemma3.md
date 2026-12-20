@@ -44,17 +44,14 @@ KV 캐시의 dtype과 크기, 프롬프트를 나눠 넣는 단위, 언어 모�
 | `kvCacheDtype` | `Dtype::Fp16` |
 | `maxRuntimeContext` | `uint32_t(-1)`: `maxTrainedContext`까지 |
 | `prefillChunk` | `512` (`0`이면 `slidingWindow`) |
-| `langLinearQuantType` | `Dtype::None`: 가중치를 `wDefaultDtype`으로 로드 |
 
 프롬프트는 `prefillChunk` 토큰씩 조각으로 나눠 넣습니다. 조각은 이미지를 가르지 않으므로, `vision`이 켜진 크기에서는 `prefillChunk`가 이미지 한 장의 토큰 수인 256 이상이어야 합니다.
 
-`langLinearQuantType`을 `Dtype::Qint8` 또는 `Dtype::Qint4`로 지정하면 로더가 체크포인트를 읽으면서 언어 모델의 Linear 가중치를 양자화합니다 ([양자화 dtype](../03-usage/tensor.md#23-양자화-dtype) 참조). 체크포인트는 같은 float 파일을 그대로 쓰므로 따로 양자화한 파일이 필요하지 않습니다. `lmHead`가 공유하는 `embedding`의 가중치는 두 값 모두에서 Qint8로 로드하고, 각 norm의 파라미터는 Fp32로 유지합니다. `visionEncoder`와 `projector`는 `wDefaultDtype`을 그대로 씁니다.
+첫 호출 전에 `dtypes.h`의 `selectDtypes<"q8">()` 또는 `selectDtypes<"q4">()`를 부르면 업로드 직전에 언어 모델의 Linear 가중치를 Qint8 또는 Qint4로 양자화합니다 ([양자화 dtype](../03-usage/tensor.md#23-양자화-dtype) 참조). 체크포인트는 같은 float 파일을 그대로 쓰므로 따로 양자화한 파일이 필요하지 않습니다. `lmHead`가 공유하는 `embedding`의 가중치는 두 세트 모두에서 Qint8이 되고, 각 norm의 파라미터는 Fp32로 유지합니다. `visionEncoder`와 `projector`는 `wDefaultDtype`을 그대로 씁니다.
 
 ```cpp
-gemma3::Net net({ .device = device }, modelCfg, {
-    .maxRuntimeContext    = 4096,
-    .langLinearQuantType = Dtype::Qint4,
-});
+gemma3::Net net({ .device = device }, modelCfg, { .maxRuntimeContext = 4096 });
+net.selectDtypes<"q4">();
 ```
 
 ## vAi 그래프
@@ -95,23 +92,27 @@ Gemma 3가 사용하는 [노드그룹](../03-usage/node-group.md)입니다. `Tra
 
 ```cpp
 input - norm1 - mhAttn - norm2 - lastRow - gate/"then" - norm3 - ffn - norm4;
-input -       "residual"/norm2 - lastRow - gate/"then" -    "residual"/norm4;
+input -          "shift"/norm2 - lastRow - gate/"then" -       "shift"/norm4;
 ```
 
-각 서브층은 입력(`norm1`, `norm3`)과 출력(`norm2`, `norm4`) 양쪽에서 정규화합니다. 출력 쪽 norm이 `residual` 슬롯으로 잔차를 받아, 별도 `Add` 없이 커널 안에서 정규화한 뒤에 더합니다.
+각 서브층은 입력(`norm1`, `norm3`)과 출력(`norm2`, `norm4`) 양쪽에서 정규화합니다. 출력 쪽 norm이 `shift` 슬롯으로 잔차를 받아, 별도 `Add` 없이 커널 안에서 정규화한 뒤에 더합니다.
 `lastRow`와 `gate`는 마지막 블록에만 있습니다. `lastRow`는 다음 토큰을 정하는 마지막 행만 FFN으로 보내고, `gate`는 토큰을 내지 않는 조각에서 닫혀서 `norm3` 이후의 계산을 건너뜁니다.
 
 #### MultiHeadAttention
 
 GQA를 쓰기 때문에 K와 V는 쿼리보다 적은 수의 헤드로 투영됩니다(4B는 `H == 8`, `Hkv == 4`). RoPE는 Q와 K에만 적용되고 V는 그대로 통과합니다.
 
+Q, K, V를 `{D, (H + 2·Hkv)·Dh}` 투영 하나로 계산합니다. `attn`은 Q를, `cacheMgr`는 K와 V를 투영 결과의 토큰 행에서 각자 놓인 자리 그대로 읽습니다.
+
 ```cpp
-input - projQ - splitQ - normQ                       - "Q"/attn;
-input - projK - splitK - normK - "K"/cacheMgr/"outK" - "K"/attn;
-input - projV - splitV         - "V"/cacheMgr/"outV" - "V"/attn - mergeOut - projOut;
+projQKV - splitHeads - normQK;
+vai::Node& qkv = normQK ? static_cast<vai::Node&>(*normQK) : static_cast<vai::Node&>(splitHeads);
+qkv - "Q"/attn;
+qkv - "K"/cacheMgr/"outK" - "K"/attn;
+qkv - "V"/cacheMgr/"outV" - "V"/attn - mergeOut - projOut;
 ```
 
-Gemma 3에서는 `normQ`와 `normK`가 생겨 RoPE 전에 Q와 K를 헤드별로 RMS 정규화합니다. `projOut`은 잔차를 받지 않고, `norm2`가 더합니다.
+Gemma 3에서는 `normQK`가 생겨 RoPE 전에 Q와 K의 헤드를 제자리에서 RMS 정규화합니다. `projOut`은 잔차를 받지 않고, `norm2`가 더합니다.
 
 모델은 이번 입력의 첫 토큰 위치를 `Rope::setStartPos()`로 연결합니다. RoPE는 이 시작 위치에 입력 안의 토큰 인덱스를 더해 회전 위치를 구합니다.
 

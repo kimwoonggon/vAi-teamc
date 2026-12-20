@@ -99,10 +99,10 @@ struct PrefillNet : public vai::NeuralNet
         }
 
         languageEncoder - vlln - vlSelfAttention;
-        vlSelfAttention - textTokens  - textKv  - output("outTextKv");
-        vlSelfAttention - imageTokens - imageKv - output("outImageKv");
+        vlSelfAttention - textTokens  - textKv  - output("outTextKv", config().oDefaultDtype);
+        vlSelfAttention - imageTokens - imageKv - output("outImageKv", config().oDefaultDtype);
 
-        input("inState") - stateEncoder - output("outStateFeatures");
+        input("inState") - stateEncoder - output("outStateFeatures", config().oDefaultDtype);
         // clang-format on
 
         causalMask = vai::createCausalMask(device(), 1);
@@ -200,6 +200,10 @@ struct PrefillNet : public vai::NeuralNet
         // clang-format on
     }
 
+    // One specialization per profile name, in profile.h; enableProfile<Name>() calls it.
+    template <vai::FixedString Name>
+    void defineProfileTags(vai::ProfileTagger& tag) = delete;
+
 private:
     // Checks a new prompt's image placeholders sit where writeConstantBuffer() laid them out.
     static void checkPrompt(const uint32_t* ids, uint32_t total, const ModelConfig& modelCfg)
@@ -263,7 +267,6 @@ struct DecodeNet : public vai::NeuralNet
           .hiddenDim = modelCfg.hiddenDim,
           .outDim = modelCfg.actionDim,
           .actType = vai::ActType::Relu,
-          .scalarScale = 1.0f / runtimeCfg.denoiseSteps,
       })
     {
         VAI_ASSERT(modelCfg.embodiment.actionWidth() <= modelCfg.actionDim);
@@ -296,10 +299,8 @@ struct DecodeNet : public vai::NeuralNet
         input("inStateFeatures") -                      "in0"/catStateActions;
         input("inActions") -            actionEncoder - "in1"/catStateActions;
         catStateActions - actionDiT -   actionDecoder - output("outActions");
-        input("inActions") - "residual"/actionDecoder;
+        input("inActions") -    "shift"/actionDecoder;
         // clang-format on
-
-        actionDecoder.fc2.setODtype(vai::Dtype::Fp32, dtypeKey());
     }
 
     // Input: action [actionChunk, actionDim], initialized with noise.
@@ -319,6 +320,10 @@ struct DecodeNet : public vai::NeuralNet
             (*this)(std::move(inputs), { { "outActions", action } }, false);
         }
     }
+
+    // One specialization per profile name, in profile.h; enableProfile<Name>() calls it.
+    template <vai::FixedString Name>
+    void defineProfileTags(vai::ProfileTagger& tag) = delete;
 };
 
 
@@ -383,6 +388,13 @@ struct Net
     {
         prefillNet.sync();
         decodeNet.sync();
+    }
+
+    template <vai::FixedString Name = "profile0">
+    void enableProfile()
+    {
+        prefillNet.enableProfile<Name>();
+        decodeNet.enableProfile<Name>();
     }
 
     void resetProfileRecords()

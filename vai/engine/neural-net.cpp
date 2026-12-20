@@ -186,20 +186,20 @@ NeuralNet::NeuralNet(const NeuralNetConfig& config)
     VAI_ASSERT(config_.oDefaultDtype != Dtype::None && !isQuantized(config_.oDefaultDtype));
 }
 
-void NeuralNet::setProfileTag(const Node* node, const std::string& tag) const
-{
-    if (profiler_->setTag(node, tag))
-        invalidateCommandBuffer();
-}
-
 const std::string& NeuralNet::profileTagOf(const Node* node) const
 {
     return profiler_->tagOf(node);
 }
 
-void NeuralNet::clearProfileTags()
+void NeuralNet::resetProfileTags(std::map<const Node*, std::string> tags)
 {
-    if (profiler_->clearTags())
+    if (profiler_->resetTags(std::move(tags)))
+        invalidateCommandBuffer();
+}
+
+void NeuralNet::disableProfile()
+{
+    if (profiler_->resetTags())
         invalidateCommandBuffer();
 }
 
@@ -357,6 +357,10 @@ void NeuralNet::sortNodes()
         for (auto& [name, slot] : node->slots_)
             if (slot.type_ == NodeSlot::PersistentOrInput && !slot.connections_.empty() && slot.value_.validShape())
                 throw std::runtime_error("Wired slot also filled by the weight loader!");
+
+    for (auto& [name, outputNode] : outputs_)
+        for (NodeSlot* producer : outputNode.slots_.at("in0").connections_)
+            producer->parent_.oDtype_.dtype_ = outputNode.oDtype_;
 }
 
 void NeuralNet::uploadModelParams()
@@ -475,10 +479,14 @@ void NeuralNet::recordCommands(const TensorRefDict& outputs)
                     auto dstIt = destinations.find(&slot);
                     Tensor* dst = (dstIt == destinations.end()) ? nullptr : dstIt->second;
 
-                    if (dst && dst->gpuBufferBound() && dst->baseOffset() == 0 &&
-                        dst->dtype() == tensor.dtype() &&
-                        dst->buffer().buffer.size() >= byteSize)
+                    if (dst && dst->gpuBufferBound() && dst->dtype() == tensor.dtype() &&
+                        (dst->baseOffset() == 0 || !isQuantized(dst->dtype())) &&
+                        dst->byteOffset() % device_.minStorageBufferOffsetAlignment() == 0 &&
+                        dst->byteOffset() + byteSize <= dst->buffer().buffer.size())
+                    {
                         tensor.data_ = dst->data_;
+                        tensor.baseOffset_ = dst->baseOffset_;
+                    }
                     else
                         tensor.bindBuffer(bufferPool_->requestBuffer(
                             eva::BUFFER_USAGE::STORAGE_BUFFER

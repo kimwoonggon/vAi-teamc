@@ -23,9 +23,9 @@
 namespace model::production::pi0 {
 
 
-using VisionEncoder = vai::group::Transformer<vai::TransformerType::Classic>;
-using LanguageEncoder = vai::group::Transformer<vai::TransformerType::Default>;
-using ActionDecoder = vai::group::Transformer<vai::TransformerType::Default>;
+using VisionEncoder = vai::group::Transformer<vai::TransformerType::Classic, vai::QkvLayout::Fused>;
+using LanguageEncoder = vai::group::Transformer<vai::TransformerType::Default, vai::QkvLayout::Fused>;
+using ActionDecoder = vai::group::Transformer<vai::TransformerType::Default, vai::QkvLayout::Fused>;
 
 
 struct ModelConfig
@@ -138,7 +138,6 @@ struct Net : public vai::NeuralNet
     , velocityHead({
           .inDim = modelCfg.action.embedDim,
           .outDim = modelCfg.actionDim,
-          .scalarScale = -1.0f / runtimeCfg.denoiseSteps,
       })
     {
         // clang-format off
@@ -146,12 +145,12 @@ struct Net : public vai::NeuralNet
         input("inPromptTokenIds")                                   - promptEmbed - "in1"/catCamsPrompt;
         catCamsPrompt - languageEncoder;
 
-        input("inState") - stateProj - output("outStateToken");
+        input("inState") - stateProj - output("outStateToken", config().oDefaultDtype);
 
         input("inStateToken")                                                       - "in0"/catStateActs;
         input("inActions") - actionProj              - actionTimeIn - actionTimeOut - "in1"/catStateActs;
         input("inActions") - stepTimeBias - "bias"/actionTimeIn;
-        input("inActions")               - "residual"/velocityHead;
+        input("inActions")                  - "shift"/velocityHead;
         catStateActs - actionDecoder - sliceActions - velocityHead - output("outActions");
         // clang-format on
 
@@ -173,8 +172,6 @@ struct Net : public vai::NeuralNet
             (*dec.cacheMgr)["V_cache"] = (*enc.cacheMgr)["V_cache"];
             dec.setStartPos(enc.cacheMgr->endPos());
         }
-
-        velocityHead.setODtype(vai::Dtype::Fp32, dtypeKey());
     }
 
     uint32_t prefixLength_ = 0;
@@ -216,6 +213,10 @@ struct Net : public vai::NeuralNet
 
         return runtime.numCameras * model.numPatches() + model.maxPromptTokens + 1 + actionChunk;
     }
+
+    // One specialization per profile name, in profile.h; enableProfile<Name>() calls it.
+    template <vai::FixedString Name>
+    void defineProfileTags(vai::ProfileTagger& tag) = delete;
 };
 
 

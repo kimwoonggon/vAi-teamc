@@ -20,8 +20,8 @@
 namespace model::production::paligemma {
 
 
-using VisionTransformer = vai::group::Transformer<vai::TransformerType::Classic>;
-using LanguageTransformer = vai::group::Transformer<vai::TransformerType::Default>;
+using VisionTransformer = vai::group::Transformer<vai::TransformerType::Classic, vai::QkvLayout::Fused>;
+using LanguageTransformer = vai::group::Transformer<vai::TransformerType::Default, vai::QkvLayout::Fused>;
 
 
 struct ModelConfig
@@ -118,6 +118,10 @@ struct Net : public vai::NeuralNet
         sync();   // The GPU may still be reading the caches' counts.
         decoder.resetCache();
     }
+
+    // One specialization per profile name, in profile.h; enableProfile<Name>() calls it.
+    template <vai::FixedString Name>
+    void defineProfileTags(vai::ProfileTagger& tag) = delete;
 
 private:
     // Each call continues after the cached tokens: the caches advance their counts on the GPU.

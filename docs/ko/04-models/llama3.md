@@ -42,15 +42,12 @@ KV 캐시의 dtype과 크기, 프롬프트를 나눠 넣는 단위, 가중치를
 | `kvCacheDtype` | `Dtype::Fp16` |
 | `maxRuntimeContext` | `uint32_t(-1)`: `maxTrainedContext`까지 |
 | `prefillChunk` | `0`: 프롬프트 전체를 한 번에 처리 |
-| `langLinearQuantType` | `Dtype::None`: 가중치를 `wDefaultDtype`으로 로드 |
 
-`langLinearQuantType`을 `Dtype::Qint8` 또는 `Dtype::Qint4`로 지정하면 로더가 체크포인트를 읽으면서 Linear 가중치를 양자화합니다 ([양자화 dtype](../03-usage/tensor.md#23-양자화-dtype) 참조). 체크포인트는 같은 float 파일을 그대로 쓰므로 따로 양자화한 파일이 필요하지 않습니다. `lmHead`가 공유하는 `embedding`의 가중치는 두 값 모두에서 Qint8로 로드하고, 각 `RmsNorm`의 scale은 Fp32로 유지합니다.
+첫 호출 전에 `dtypes.h`의 `selectDtypes<"q8">()` 또는 `selectDtypes<"q4">()`를 부르면 업로드 직전에 Linear 가중치를 Qint8 또는 Qint4로 양자화합니다 ([양자화 dtype](../03-usage/tensor.md#23-양자화-dtype) 참조). 체크포인트는 같은 float 파일을 그대로 쓰므로 따로 양자화한 파일이 필요하지 않습니다. `lmHead`가 공유하는 `embedding`의 가중치는 두 세트 모두에서 Qint8이 되고, 각 `RmsNorm`의 scale은 Fp32로 유지합니다.
 
 ```cpp
-llama3::Net net({ .device = device }, modelCfg, {
-    .maxRuntimeContext    = 4096,
-    .langLinearQuantType = Dtype::Qint4,
-});
+llama3::Net net({ .device = device }, modelCfg, { .maxRuntimeContext = 4096 });
+net.selectDtypes<"q4">();
 ```
 
 ## vAi 그래프
@@ -81,26 +78,30 @@ Llama 3가 사용하는 [노드그룹](../03-usage/node-group.md)입니다. 모�
 #### TransformerBlock
 
 ```cpp
-input - norm1 -    mhAttn - lastRow - gate/"then" - norm2 -    ffn;
-input - "residual"/mhAttn - lastRow - gate/"then" - "residual"/ffn;
+input - norm1 - mhAttn - lastRow - gate/"then" - norm2 - ffn;
+input - "shift"/mhAttn - lastRow - gate/"then" - "shift"/ffn;
 ```
 
-별도 `Add`를 두지 않고 각 서브층의 마지막 투영이 `residual` 슬롯으로 받아 커널 안에서 더합니다.
+별도 `Add`를 두지 않고 각 서브층의 마지막 투영이 `shift` 슬롯으로 받아 커널 안에서 더합니다.
 `lastRow`와 `gate`는 설정에 따라 생기는 `optional` 멤버이고, 없으면 연결에서 빠집니다. Llama 3는 마지막 블록에만 `lastRow`를 두어, 다음 토큰을 정하는 마지막 행만 FFN으로 보냅니다. `gate`는 `prefillChunk`를 지정했을 때 마지막 블록에 생기고, 토큰을 내지 않는 조각에서는 닫혀서 FFN 이후의 계산을 건너뜁니다.
 
 #### MultiHeadAttention
 
 GQA를 쓰기 때문에 K와 V는 쿼리보다 적은 수의 헤드로 투영됩니다(`H == 32`, `Hkv == 8`). RoPE는 Q와 K에만 적용되고 V는 그대로 통과합니다.
 
+Q, K, V를 `{D, (H + 2·Hkv)·Dh}` 투영 하나로 계산합니다. `attn`은 Q를, `cacheMgr`는 K와 V를 투영 결과의 토큰 행에서 각자 놓인 자리 그대로 읽습니다.
+
 ```cpp
-input - projQ - splitQ - normQ                       - "Q"/attn;
-input - projK - splitK - normK - "K"/cacheMgr/"outK" - "K"/attn;
-input - projV - splitV         - "V"/cacheMgr/"outV" - "V"/attn - mergeOut - projOut;
+projQKV - splitHeads - normQK;
+vai::Node& qkv = normQK ? static_cast<vai::Node&>(*normQK) : static_cast<vai::Node&>(splitHeads);
+qkv - "Q"/attn;
+qkv - "K"/cacheMgr/"outK" - "K"/attn;
+qkv - "V"/cacheMgr/"outV" - "V"/attn - mergeOut - projOut;
 ```
 
-`normQ`와 `normK`는 QK 정규화를 쓰는 모델에서만 생기는 `optional` 멤버이고, Llama 3에서는 생기지 않습니다.
+`normQK`는 Q와 K의 헤드를 제자리에서 RMS 정규화하는 `optional` 멤버입니다. Llama 3는 QK 정규화를 쓰지 않으므로 생기지 않고, `qkv`는 `splitHeads`입니다.
 
-`projOut`이 블록의 잔차를 `residual`로 받아 투영 결과에 더합니다.
+`projOut`이 블록의 잔차를 `shift`로 받아 투영 결과에 더합니다.
 
 모델은 이번 입력의 첫 토큰 위치를 `Rope::setStartPos()`로 연결합니다. RoPE는 이 시작 위치에 입력 안의 토큰 인덱스를 더해 회전 위치를 구합니다.
 
@@ -112,7 +113,7 @@ input - projV - splitV         - "V"/cacheMgr/"outV" - "V"/attn - mergeOut - pro
 gateValue - gatedMul - out;   // 2048 -> 16384 -> 8192 -> 2048
 ```
 
-`out`도 블록의 잔차를 `residual`로 받습니다.
+`out`도 블록의 잔차를 `shift`로 받습니다.
 
 ### 사용 노드
 

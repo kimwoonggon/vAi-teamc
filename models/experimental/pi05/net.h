@@ -82,6 +82,10 @@ struct PrefillNet : public vai::NeuralNet
 
         (*this)({ { "inImages", images }, { "inPromptTokenIds", promptTokenIds } }, {}, false);
     }
+
+    // One specialization per profile name, in profile.h; enableProfile<Name>() calls it.
+    template <vai::FixedString Name>
+    void defineProfileTags(vai::ProfileTagger& tag) = delete;
 };
 
 
@@ -109,11 +113,10 @@ struct DecodeNet : public vai::NeuralNet
     , velocityHead({
           .inDim = modelCfg.action.embedDim,
           .outDim = modelCfg.actionDim,
-          .scalarScale = -1.0f / runtimeCfg.denoiseSteps,
       })
     {
         // clang-format off
-        input("inActions") -                         "residual"/velocityHead;
+        input("inActions") -                            "shift"/velocityHead;
         input("inActions") - actionProj -       actionDecoder - velocityHead - output("outActions");
         input("inActions") - condTable - "cond"/actionDecoder;
         // clang-format on
@@ -132,8 +135,6 @@ struct DecodeNet : public vai::NeuralNet
             (*dec.cacheMgr)["V_cache"] = (*enc.cacheMgr)["V_cache"];
             dec.setStartPos(enc.cacheMgr->endPos());
         }
-
-        velocityHead.setODtype(vai::Dtype::Fp32, dtypeKey());
     }
 
     // Input: action [actionChunk, actionDim], initialized with noise.
@@ -145,6 +146,10 @@ struct DecodeNet : public vai::NeuralNet
         for (uint32_t step = 0; step < denoiseSteps; ++step)
             (*this)({ { "inActions", *action } }, { { "outActions", action } }, false);
     }
+
+    // One specialization per profile name, in profile.h; enableProfile<Name>() calls it.
+    template <vai::FixedString Name>
+    void defineProfileTags(vai::ProfileTagger& tag) = delete;
 };
 
 
@@ -201,6 +206,13 @@ struct Net
     {
         prefillNet.sync();
         decodeNet.sync();
+    }
+
+    template <vai::FixedString Name = "profile0">
+    void enableProfile()
+    {
+        prefillNet.enableProfile<Name>();
+        decodeNet.enableProfile<Name>();
     }
 
     void resetProfileRecords()

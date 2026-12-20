@@ -23,8 +23,8 @@
 namespace model::production::pi05 {
 
 
-using VisionEncoder = vai::group::Transformer<vai::TransformerType::Classic>;
-using LanguageEncoder = vai::group::Transformer<vai::TransformerType::Default>;
+using VisionEncoder = vai::group::Transformer<vai::TransformerType::Classic, vai::QkvLayout::Fused>;
+using LanguageEncoder = vai::group::Transformer<vai::TransformerType::Default, vai::QkvLayout::Fused>;
 
 
 struct ModelConfig
@@ -125,7 +125,6 @@ struct Net : public vai::NeuralNet
     , velocityHead({
           .inDim = modelCfg.action.embedDim,
           .outDim = modelCfg.actionDim,
-          .scalarScale = -1.0f / runtimeCfg.denoiseSteps,
       })
     {
         // clang-format off
@@ -133,7 +132,7 @@ struct Net : public vai::NeuralNet
         input("inPromptTokenIds")                                   - promptEmbed - "in1"/catCamsPrompt;
         catCamsPrompt - languageEncoder;
 
-        input("inActions") -                         "residual"/velocityHead;
+        input("inActions") -                            "shift"/velocityHead;
         input("inActions") - actionProj -       actionDecoder - velocityHead - output("outActions");
         input("inActions") - condTable - "cond"/actionDecoder;
         // clang-format on
@@ -153,8 +152,6 @@ struct Net : public vai::NeuralNet
             (*dec.cacheMgr)["V_cache"] = (*enc.cacheMgr)["V_cache"];
             dec.setStartPos(enc.cacheMgr->endPos());
         }
-
-        velocityHead.setODtype(vai::Dtype::Fp32, dtypeKey());
     }
 
     // Input: images [cameras, C, S, S], promptTokenIds [T] carrying task and state.
@@ -189,6 +186,10 @@ struct Net : public vai::NeuralNet
 
         return runtime.numCameras * model.numPatches() + model.maxPromptTokens + actionChunk;
     }
+
+    // One specialization per profile name, in profile.h; enableProfile<Name>() calls it.
+    template <vai::FixedString Name>
+    void defineProfileTags(vai::ProfileTagger& tag) = delete;
 };
 
 

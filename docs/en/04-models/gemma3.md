@@ -44,17 +44,14 @@ This determines the dtype and the amount of KV cache to allocate, the unit in wh
 | `kvCacheDtype` | `Dtype::Fp16` |
 | `maxRuntimeContext` | `uint32_t(-1)`: up to `maxTrainedContext` |
 | `prefillChunk` | `512` (`0`: `slidingWindow`) |
-| `langLinearQuantType` | `Dtype::None`: weights are loaded at `wDefaultDtype` |
 
 A prompt is fed in chunks of `prefillChunk` tokens. A chunk never splits an image, so with `vision` set, `prefillChunk` must be at least 256, the number of tokens one image takes.
 
-Setting `langLinearQuantType` to `Dtype::Qint8` or `Dtype::Qint4` makes the loader quantize the language model's Linear weights as it reads the checkpoint (see [Quantized dtypes](../03-usage/tensor.md#23-quantized-dtypes)). The checkpoint is the same float file, so no separately quantized file is needed. The weight of `embedding`, which `lmHead` shares, is loaded as Qint8 with either value, and each norm's parameters remain Fp32. `visionEncoder` and `projector` keep `wDefaultDtype`.
+Calling `selectDtypes<"q8">()` or `selectDtypes<"q4">()` from `dtypes.h` before the first call quantizes the language model's Linear weights to Qint8 or Qint4 right before they are uploaded (see [Quantized dtypes](../03-usage/tensor.md#23-quantized-dtypes)). The checkpoint is the same float file, so no separately quantized file is needed. The weight of `embedding`, which `lmHead` shares, becomes Qint8 with either set, and each norm's parameters remain Fp32. `visionEncoder` and `projector` keep `wDefaultDtype`.
 
 ```cpp
-gemma3::Net net({ .device = device }, modelCfg, {
-    .maxRuntimeContext    = 4096,
-    .langLinearQuantType = Dtype::Qint4,
-});
+gemma3::Net net({ .device = device }, modelCfg, { .maxRuntimeContext = 4096 });
+net.selectDtypes<"q4">();
 ```
 
 ## vAi graph
@@ -95,23 +92,27 @@ Gemma 3 uses these [node groups](../03-usage/node-group.md). `Transformer`, `Tra
 
 ```cpp
 input - norm1 - mhAttn - norm2 - lastRow - gate/"then" - norm3 - ffn - norm4;
-input -       "residual"/norm2 - lastRow - gate/"then" -    "residual"/norm4;
+input -          "shift"/norm2 - lastRow - gate/"then" -       "shift"/norm4;
 ```
 
-Each sublayer is normalized on both its input (`norm1`, `norm3`) and its output (`norm2`, `norm4`). The output norms take the residual through their `residual` slot and add it after normalizing, within the kernel and without a separate `Add`.
+Each sublayer is normalized on both its input (`norm1`, `norm3`) and its output (`norm2`, `norm4`). The output norms take the residual through their `shift` slot and add it after normalizing, within the kernel and without a separate `Add`.
 `lastRow` and `gate` exist only in the last block. `lastRow` sends only the last row, which determines the next token, to the FFN. `gate` closes for a chunk that produces no token and skips the computation from `norm3` on.
 
 #### MultiHeadAttention
 
 With GQA, K and V are projected into fewer heads than the queries (`H == 8`, `Hkv == 4` in 4B). RoPE applies only to Q and K; V passes through unchanged.
 
+Q, K, and V are computed with a single `{D, (H + 2·Hkv)·Dh}` projection. `attn` reads Q, and `cacheMgr` K and V, where each sits in the projection's token rows.
+
 ```cpp
-input - projQ - splitQ - normQ                       - "Q"/attn;
-input - projK - splitK - normK - "K"/cacheMgr/"outK" - "K"/attn;
-input - projV - splitV         - "V"/cacheMgr/"outV" - "V"/attn - mergeOut - projOut;
+projQKV - splitHeads - normQK;
+vai::Node& qkv = normQK ? static_cast<vai::Node&>(*normQK) : static_cast<vai::Node&>(splitHeads);
+qkv - "Q"/attn;
+qkv - "K"/cacheMgr/"outK" - "K"/attn;
+qkv - "V"/cacheMgr/"outV" - "V"/attn - mergeOut - projOut;
 ```
 
-Gemma 3 creates `normQ` and `normK`, which RMS-normalize Q and K per head before RoPE. `projOut` does not take the residual; `norm2` adds it.
+Gemma 3 creates `normQK`, which RMS-normalizes Q's and K's heads in place before RoPE. `projOut` does not take the residual; `norm2` adds it.
 
 The model supplies the position of the first input token through `Rope::setStartPos()`. RoPE adds the index of each token within the input to that starting position.
 
