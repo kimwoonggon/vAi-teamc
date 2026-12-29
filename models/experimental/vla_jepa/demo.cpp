@@ -24,6 +24,7 @@
 =============================================================================*/
 
 #include "net.h"
+#include "profile.h"
 #include "lerobot-weights.h"
 #include "processing.h"
 #include "verify.h"
@@ -43,117 +44,6 @@
 
 using namespace vai;
 namespace jepa = model::experimental::vla_jepa;
-
-
-/////////////////////////////////////////////////////////////////////////////////////////
-// Tag nodes for profiling — by tower and kernel shape, so identical-shape ops across a
-// tower collapse to one row per distinct kernel.
-/////////////////////////////////////////////////////////////////////////////////////////
-void setProfileTags(jepa::Net& net)
-{
-    auto lin = [](const char* tower, uint32_t in, uint32_t out) {
-        return std::string(tower) + ".Linear.[" + std::to_string(in) + "x" + std::to_string(out) + "]";
-    };
-    const auto& cfg = net.modelCfg;
-    const uint32_t Dv = cfg.vision.embedDim, Dvff = cfg.vision.ffnHiddenDim, D = cfg.language.embedDim;
-
-    auto& vision = net.visionEncoder;
-    for (auto& b : vision.encoder.blocks)
-    {
-        b.norm1.setProfileTag("Vision.LayerNorm");
-        b.mhAttn.projQKV.setProfileTag(lin("Vision", Dv, 3 * Dv));
-        if (b.mhAttn.cacheMgr)
-            b.mhAttn.cacheMgr->setProfileTag("Vision.Rope");
-        b.mhAttn.attn.setProfileTag("Vision.Attn");
-        b.mhAttn.projOut.setProfileTag(lin("Vision", Dv, Dv));
-        b.norm2.setProfileTag("Vision.LayerNorm");
-        b.ffn.fc1.setProfileTag(lin("Vision", Dv, Dvff));
-        b.ffn.fc2.setProfileTag(lin("Vision", Dvff, Dv));
-    }
-    vision.patchEmbed.perPatches.setProfileTag("Vision.Permute");
-    vision.patchEmbed.project.setProfileTag(lin("Vision", vision.patchEmbed.K, Dv));
-    vision.posEmbed.setProfileTag("Vision.PosEmbed");
-    vision.encoder.finalNorm->setProfileTag("Vision.LayerNorm");
-    vision.connector.projector.fc1.setProfileTag(lin("Vision", 4 * Dv, 4 * Dv));
-    vision.connector.projector.fc2.setProfileTag(lin("Vision", 4 * Dv, D));
-    for (auto& c : vision.deepConnectors)
-    {
-        if (c.tokenNorm)
-            c.tokenNorm->setProfileTag("Vision.LayerNorm");
-        c.projector.fc1.setProfileTag(lin("Vision", 4 * Dv, 4 * Dv));
-        c.projector.fc2.setProfileTag(lin("Vision", 4 * Dv, D));
-    }
-    net.imageCopy.setProfileTag("Language.IndexCopy");
-    net.embedding.setProfileTag("Language.Embedding");
-
-    const auto& lc = cfg.language;
-    const uint32_t Dq = lc.numQHeads * lc.headDim, Dkv = lc.numKVHeads * lc.headDim, Dff = lc.ffnHiddenDim;
-    for (auto& b : net.decoder.blocks)
-    {
-        b.norm1.setProfileTag("Language.RmsNorm");
-        b.mhAttn.projQ.setProfileTag(lin("Language", D, Dq));
-        b.mhAttn.projK.setProfileTag(lin("Language", D, Dkv));
-        b.mhAttn.projV.setProfileTag(lin("Language", D, Dkv));
-        if (b.mhAttn.normQ)
-            b.mhAttn.normQ->setProfileTag("Language.RmsNorm.QK");
-        if (b.mhAttn.normK)
-            b.mhAttn.normK->setProfileTag("Language.RmsNorm.QK");
-        if (b.mhAttn.cacheMgr)
-            b.mhAttn.cacheMgr->setProfileTag("Language.Rope");
-        b.mhAttn.attn.setProfileTag("Language.Attn");
-        b.mhAttn.projOut.setProfileTag(lin("Language", Dq, D));
-        b.norm2.setProfileTag("Language.RmsNorm");
-        b.ffn.gateValue.setProfileTag(lin("Language", D, 2 * Dff));
-        b.ffn.gatedMul.setProfileTag("Language.GatedMul");
-        b.ffn.out.setProfileTag(lin("Language", Dff, D));
-    }
-    for (auto& add : net.decoder.deepAdds)
-        add.setProfileTag("Language.IndexAdd");
-
-    const uint32_t Da = cfg.action.embedDim, Daff = cfg.action.ffnHiddenDim;
-    for (auto& kv : net.crossKv)
-    {
-        kv.projK.setProfileTag(lin("Context", D, Da));
-        kv.projV.setProfileTag(lin("Context", D, Da));
-        kv.perK.setProfileTag("Context.Permute");
-        kv.perV.setProfileTag("Context.Permute");
-    }
-    net.stateEncoder.fc1.setProfileTag(lin("State", cfg.stateDim, cfg.hiddenDim));
-    net.stateEncoder.fc2.setProfileTag(lin("State", cfg.hiddenDim, Da));
-    net.futureTokens.setProfileTag("State.Embedding");
-    net.catPrefix.setProfileTag("State.Concat");
-
-    for (auto& b : net.actionDiT.blocks)
-    {
-        b.norm1.setProfileTag("Action.LayerNorm");
-        if (b.selfAttn)
-        {
-            b.selfAttn->projQ.setProfileTag(lin("Action", Da, Da));
-            b.selfAttn->projK.setProfileTag(lin("Action", Da, Da));
-            b.selfAttn->projV.setProfileTag(lin("Action", Da, Da));
-            b.selfAttn->attn.setProfileTag("Action.Attn");
-            b.selfAttn->projOut.setProfileTag(lin("Action", Da, Da));
-        }
-        else if (b.crossAttn)
-        {
-            b.crossAttn->projQ.setProfileTag(lin("Action", Da, Da));
-            b.crossAttn->attn.setProfileTag("Action.CrossAttn");
-            b.crossAttn->projOut.setProfileTag(lin("Action", Da, Da));
-        }
-        b.norm3.setProfileTag("Action.LayerNorm");
-        b.ffn.fc1.setProfileTag(lin("Action", Da, Daff));
-        b.ffn.fc2.setProfileTag(lin("Action", Daff, Da));
-    }
-    net.actionDiT.finalNorm.setProfileTag("Action.LayerNorm");
-    net.actionDiT.projOut.setProfileTag(lin("Action", Da, cfg.hiddenDim));
-    net.stepTable.setProfileTag("Action.CyclicTableReader");
-    net.actionEncoder.w1.setProfileTag(lin("Action", cfg.actionDim, Da));
-    net.actionEncoder.w2.setProfileTag(lin("Action", Da, Da));
-    net.actionEncoder.w3.setProfileTag(lin("Action", Da, Da));
-    net.catSequence.setProfileTag("Action.Concat");
-    net.actionDecoder.setProfileTag(lin("Action", cfg.hiddenDim, cfg.hiddenDim));
-    net.velocityHead.setProfileTag("Action.VelocityHead");
-}
 
 
 struct Options
@@ -235,7 +125,7 @@ int run(Options options)
     // clang-format on
 
     if (options.profile)
-        setProfileTags(net);
+        net.enableProfile();
 
     // Load weights and the normalizer statistics
     const std::string ckptDir = options.dataDir + "/ckpts/vla_jepa/lerobot/" + modelCfg.variant;

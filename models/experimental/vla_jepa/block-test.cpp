@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <variant>
 #include <vector>
 
 using namespace vai;
@@ -110,7 +111,7 @@ struct DitBlockNet : public NeuralNet
     , kv({ .base = base, .contextDim = 2048 })
     , block({ .base = base, .crossAttention = cross })
     {
-        input("x") - block - output("y");
+        input("x") - block - output("y", config().oDefaultDtype);
         input("cond") - "cond"/block;
         if (cross)
         {
@@ -132,19 +133,21 @@ void testDitBlock(const Checkpoint& ckpt, bool cross, Dtype dt)
         node["bias"] = Tensor(ckpt[p + key + ".bias"], dt);
     };
     auto& b = net.block;
-    if (cross)
+    if (auto* crossAttn = std::get_if<gr00t::CrossAttention>(&b.attn))
     {
         lin(net.kv.projK, "attn1.to_k");
         lin(net.kv.projV, "attn1.to_v");
-        lin(b.crossAttn->projQ, "attn1.to_q");
-        lin(b.crossAttn->projOut, "attn1.to_out.0");
+        lin(crossAttn->projQ, "attn1.to_q");
+        lin(crossAttn->projOut, "attn1.to_out.0");
     }
-    else
+    else if (auto* selfAttn = std::get_if<gr00t::ActionDiTBlock::SelfAttention>(&b.attn))
     {
-        lin(b.selfAttn->projQ, "attn1.to_q");
-        lin(b.selfAttn->projK, "attn1.to_k");
-        lin(b.selfAttn->projV, "attn1.to_v");
-        lin(b.selfAttn->projOut, "attn1.to_out.0");
+        // to_q, to_k and to_v stacked into the one projection
+        for (const char* param : { "weight", "bias" })
+            selfAttn->projQKV[param] = concat(
+                { ckpt[p + "attn1.to_q." + param], ckpt[p + "attn1.to_k." + param], ckpt[p + "attn1.to_v." + param] },
+                dt);
+        lin(selfAttn->projOut, "attn1.to_out.0");
     }
     b.norm3["scale"] = Tensor({ base.embedDim }, Dtype::Fp32).setFloats(std::vector<float>(base.embedDim, 1.0f));
     lin(b.ffn.fc1, "ff.net.0.proj");
@@ -189,7 +192,7 @@ struct DecoderBlockNet : public NeuralNet
     : NeuralNet(cfg)
     , block({ .base = base })
     {
-        input("x") - block - output("y");
+        input("x") - block - output("y", config().oDefaultDtype);
         mask = createCausalMask(device(), 1);
         block.mhAttn.attn.setCausalMask(mask);
         positions = device().createBuffer({
@@ -216,12 +219,17 @@ void testDecoderBlock(const Checkpoint& ckpt, Dtype dt)
     auto& b = net.block;
     b.norm1["scale"] = Tensor(ckpt[p + "input_layernorm.weight"], Dtype::Fp32);
     b.norm2["scale"] = Tensor(ckpt[p + "post_attention_layernorm.weight"], Dtype::Fp32);
-    b.mhAttn.projQ["weight"] = Tensor(ckpt[p + "self_attn.q_proj.weight"], dt);
-    b.mhAttn.projK["weight"] = Tensor(ckpt[p + "self_attn.k_proj.weight"], dt);
-    b.mhAttn.projV["weight"] = Tensor(ckpt[p + "self_attn.v_proj.weight"], dt);
+    b.mhAttn.projQKV["weight"] = concat(
+        { ckpt[p + "self_attn.q_proj.weight"], ckpt[p + "self_attn.k_proj.weight"], ckpt[p + "self_attn.v_proj.weight"] },
+        dt);
     b.mhAttn.projOut["weight"] = Tensor(ckpt[p + "self_attn.o_proj.weight"], dt);
-    (*b.mhAttn.normQ)["scale"] = Tensor(ckpt[p + "self_attn.q_norm.weight"], Dtype::Fp32);
-    (*b.mhAttn.normK)["scale"] = Tensor(ckpt[p + "self_attn.k_norm.weight"], Dtype::Fp32);
+    // One QK norm over Q's heads then K's: q_norm's row Hq times, then k_norm's Hkv times.
+    if (auto& normQK = b.mhAttn.normQK)
+    {
+        std::vector<SafetensorRef> scales(b.mhAttn.Hq, ckpt[p + "self_attn.q_norm.weight"]);
+        scales.insert(scales.end(), b.mhAttn.Hkv, ckpt[p + "self_attn.k_norm.weight"]);
+        (*normQK)["scale"] = concat(scales, Dtype::Fp32).reshape({ b.mhAttn.Hq + b.mhAttn.Hkv, b.mhAttn.Dh });
+    }
     b.ffn.gateValue["weight"] = concat({ ckpt[p + "mlp.gate_proj.weight"], ckpt[p + "mlp.up_proj.weight"] }, dt);
     b.ffn.out["weight"] = Tensor(ckpt[p + "mlp.down_proj.weight"], dt);
 

@@ -236,8 +236,7 @@ struct Net : public vai::NeuralNet
     , velocityHead({
           .inDim = modelCfg.hiddenDim,
           .outDim = modelCfg.actionDim,
-          .scalarScale = 1.0f / runtimeCfg.denoiseSteps,   // Euler: x + dt * v
-      })
+      })   // Euler: x + dt * v, dt the [actionDim] "scale" the loader fills
     {
         const uint32_t crossBlocks = modelCfg.crossBlocks();
         crossKv.reserve(crossBlocks);
@@ -265,20 +264,20 @@ struct Net : public vai::NeuralNet
         {
             const std::string n = std::to_string(j);
             condRows - crossKv[j];
-            crossKv[j]/"K" - output("outCrossK" + n);
-            crossKv[j]/"V" - output("outCrossV" + n);
+            crossKv[j]/"K" - output("outCrossK" + n, config().oDefaultDtype);
+            crossKv[j]/"V" - output("outCrossV" + n, config().oDefaultDtype);
             input("inCrossK" + n) - ("K" + n)/actionDiT;
             input("inCrossV" + n) - ("V" + n)/actionDiT;
         }
 
         input("inState")     - stateEncoder - "in0"/catPrefix;
         input("inFutureIds") - futureTokens - "in1"/catPrefix;
-        catPrefix - output("outPrefix");
+        catPrefix - output("outPrefix", config().oDefaultDtype);
 
         input("inPrefix") -                  "in0"/catSequence;
         input("inActions") - actionEncoder - "in1"/catSequence;
-        input("inActions") -                            "residual"/velocityHead;
-        catSequence - actionDiT - actionRows - actionDecoder - velocityHead - output("outActions");
+        input("inActions") -                               "shift"/velocityHead;
+        catSequence - actionDiT - actionRows - actionDecoder - velocityHead - output("outActions", vai::Dtype::Fp32);
 
         input("inActions") - stepTable;
         stepTable - ditCond -   "cond"/actionDiT;
@@ -286,12 +285,13 @@ struct Net : public vai::NeuralNet
         stepTable - positions - "positions"/actionEncoder;
 
         // For comparing with a reference
-        visionEncoder - output("outImageTokens");
+        // (at the working dtype: these nodes feed the rest of the net too)
+        visionEncoder - output("outImageTokens", config().oDefaultDtype);
         for (size_t j = 0; j < modelCfg.deepstack.size(); ++j)
-            visionEncoder/("deep" + std::to_string(j)) - output("outDeep" + std::to_string(j));
-        decoder.blocks[0] - output("outHidden0");
-        decoder.blocks[midBlock] - output("outHiddenMid");
-        condRows - output("outCond");
+            visionEncoder/("deep" + std::to_string(j)) - output("outDeep" + std::to_string(j), config().oDefaultDtype);
+        decoder.blocks[0] - output("outHidden0", config().oDefaultDtype);
+        decoder.blocks[midBlock] - output("outHiddenMid", config().oDefaultDtype);
+        condRows - output("outCond", config().oDefaultDtype);
         // clang-format on
 
         causalMask = vai::createCausalMask(device(), 1);
@@ -303,8 +303,6 @@ struct Net : public vai::NeuralNet
 
         tokenPositions = hostBuffer(runtimeCfg.maxTokens * 3);
         decoder.setPositions(tokenPositions);
-
-        velocityHead.setODtype(vai::Dtype::Fp32, dtypeKey());
     }
 
     // Input: images [cameras, 3, imageSize, imageSize] in [-1, 1]. promptTokenIds [T],
@@ -438,6 +436,10 @@ struct Net : public vai::NeuralNet
         }
         (*this)(std::move(inputs), { { "outActions", action } }, false);
     }
+
+    // One specialization per profile name, in profile.h; enableProfile<Name>() calls it.
+    template <vai::FixedString Name>
+    void defineProfileTags(vai::ProfileTagger& tag) = delete;
 
 private:
     eva::Buffer hostBuffer(uint32_t words)

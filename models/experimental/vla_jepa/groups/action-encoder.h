@@ -46,7 +46,7 @@ struct ActionEncoder : public vai::NodeGroup
 
         defineSlot("in0", w1.slot("in0"));
         defineSlot("timeBias", w2.slot("bias"));   // wired bias: added before the activation
-        defineSlot("positions", w3.slot("residual"));
+        defineSlot("positions", w3.slot("shift"));
         defineSlot("out0", w3.slot("out0"));
     }
 };

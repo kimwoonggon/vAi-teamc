@@ -13,7 +13,7 @@
 
 namespace model::experimental::vla_jepa::group {
 
-using DecoderBlock = vai::group::TransformerBlock<vai::TransformerType::Default, vai::QkvLayout::Separate>;
+using DecoderBlock = vai::group::TransformerBlock<vai::TransformerType::Default, vai::QkvLayout::Fused>;
 
 
 /////////////////////////////////////////////////////////////////////////////////////////
