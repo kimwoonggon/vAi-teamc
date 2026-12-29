@@ -13,6 +13,8 @@
                  actions after every Euler step                1e-4    5e-2
                  normalized actions, max |diff|                5e-4    5e-2
                  robot actions, max |diff|                     5e-4    5e-2
+                 output dtypes, as wired and as returned       equal   equal
+                 actions with and without debug outputs        same bits
 
                FP32 limits sit ~20x above the worst error seen over five input sets
                (<= 6e-6 rel L2): FP32 sums in another order differ by ~1e-6 after 28
@@ -32,6 +34,7 @@
 #include "vai/engine/tensor.h"
 #include "vai/engine/weights.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -46,31 +49,7 @@ namespace model::experimental::vla_jepa {
 // A tensor's values as floats, downloaded if they are on the GPU.
 inline std::vector<float> toFloats(vai::Tensor tensor)
 {
-    const size_t n = tensor.numElements();
-    if (tensor.dtype() == vai::Dtype::Fp32)
-    {
-        const float* values = tensor.getData<float>();
-        return { values, values + n };
-    }
-    if (tensor.dtype() != vai::Dtype::Fp16)
-        throw std::invalid_argument("toFloats: FP32 or FP16 only");
-
-    const uint16_t* halves = tensor.getData<uint16_t>();
-    std::vector<float> out(n);
-    for (size_t i = 0; i < n; ++i)
-    {
-        const uint32_t exponent = (halves[i] >> 10) & 31;
-        const uint32_t mantissa = halves[i] & 1023;
-        float value;
-        if (exponent == 31)
-            value = mantissa ? NAN : INFINITY;
-        else if (exponent == 0)
-            value = std::ldexp(float(mantissa), -24);
-        else
-            value = std::ldexp(float(mantissa + 1024), int(exponent) - 25);
-        out[i] = halves[i] >> 15 ? -value : value;
-    }
-    return out;
+    return tensor.getData<float>();
 }
 
 
@@ -172,6 +151,22 @@ public:
             if (std::abs(norm[g] - 0.5f) < 0.05f)
                 printf("         note: step %zu's gripper (%.4f) sits near the 0.5 threshold\n", t, norm[g]);
         }
+    }
+
+    // Counts a check whose row the caller printed.
+    void require(bool ok) { passed_ = passed_ && ok; }
+
+    // Two runs of the same actions, bit for bit.
+    void checkBits(const char* name, const std::vector<float>& actual, const std::vector<float>& expected)
+    {
+        size_t differing = actual.size() == expected.size() ? 0 : std::max(actual.size(), expected.size());
+        if (differing == 0)
+            for (size_t i = 0; i < expected.size(); ++i)
+                differing += std::bit_cast<uint32_t>(actual[i]) != std::bit_cast<uint32_t>(expected[i]);
+        const bool ok = differing == 0 && !expected.empty();
+        passed_ = passed_ && ok;
+        printf("  [%s] %-22s %zu of %zu values differ in their bits\n", ok ? " ok " : "FAIL", name, differing,
+               expected.size());
     }
 
     // Prints the verdict. True when everything held.

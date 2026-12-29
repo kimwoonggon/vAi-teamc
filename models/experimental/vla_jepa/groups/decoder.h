@@ -7,6 +7,7 @@
 #define EXPERIMENTAL_VLA_JEPA_GROUPS_DECODER_H
 
 #include "vai/groups/transformer.h"
+#include "vai/nodes/identity.h"
 #include "vai/nodes/index-copy.h"
 #include <string>
 #include <vector>
@@ -20,6 +21,8 @@ using DecoderBlock = vai::group::TransformerBlock<vai::TransformerType::Default,
 // Decoder - Qwen3-VL's language decoder with DeepStack, and no closing norm
 // Input: in0 [T, embedDim]
 //        deep0.. [B * tokensPerImage, embedDim], one DeepStack tap each
+//        deepIndex0.. [B * tokensPerImage], the image tokens' rows, in the order the taps hold them
+//        positions [T, 3], each token's (t, h, w)
 // Output: out0 [T, embedDim], the last block's output, every row
 //
 // VLA-JEPA reads the last block's output as it leaves the block (a hook on
@@ -28,12 +31,13 @@ using DecoderBlock = vai::group::TransformerBlock<vai::TransformerType::Default,
 //
 // Block j's output takes tap j at the image tokens' rows before block j + 1 reads
 // it. The policy reads every token's state once, so no block keeps a KV cache.
-// RoPE rotates by the positions the owner writes per token (MRoPE).
+// RoPE rotates by each token's row of positions (MRoPE).
 /////////////////////////////////////////////////////////////////////////////////////////
 struct Decoder : public vai::NodeGroup
 {
     std::vector<DecoderBlock> blocks;
     std::vector<vai::node::IndexCopy> deepAdds;
+    vai::node::Identity positions;   // hands positions to every block's attn and cacheMgr
 
     struct Config
     {
@@ -62,32 +66,28 @@ struct Decoder : public vai::NodeGroup
             else
                 blocks[i - 1] - blocks[i];
         }
+        for (auto& block : blocks)
+        {
+            positions - "positions"/block.mhAttn.attn;
+            if (block.mhAttn.cacheMgr)
+                positions - "positions"/ *block.mhAttn.cacheMgr;
+        }
         // clang-format on
 
         defineSlot("in0", blocks[0].slot("in0"));
         defineSlot("out0", blocks.back().slot("out0"));
+        defineSlot("positions", positions.slot("in0"));
         for (size_t j = 0; j < deepAdds.size(); ++j)
+        {
             defineSlot("deep" + std::to_string(j), deepAdds[j].slot("src"));
+            defineSlot("deepIndex" + std::to_string(j), deepAdds[j].slot("index"));
+        }
     }
 
     void setCausalMask(eva::Buffer buffer)
     {
         for (auto& block : blocks)
             block.mhAttn.attn.setCausalMask(buffer);
-    }
-
-    // positions [T, 3]: each token's (t, h, w).
-    void setPositions(eva::Buffer buffer)
-    {
-        for (auto& block : blocks)
-            block.mhAttn.setPositions(buffer);
-    }
-
-    // index [B * tokensPerImage]: the image tokens' rows, in the order the taps hold them.
-    void setImageIndex(eva::Buffer buffer)
-    {
-        for (auto& add : deepAdds)
-            add.setIndex(buffer);
     }
 };
 

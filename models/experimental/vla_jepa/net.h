@@ -11,6 +11,7 @@
 #include "groups/action-dit.h"
 #include "groups/action-encoder.h"
 #include "groups/vision-encoder.h"
+#include "prompt-layout.h"
 #include "vai/groups/feed-forward.h"
 #include "vai/nodes/concat.h"
 #include "vai/nodes/cyclic-table-reader.h"
@@ -21,7 +22,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstring>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -138,7 +138,7 @@ private:
 
 struct RuntimeConfig
 {
-    uint32_t maxTokens = 512;   // backbone tokens, images and text, the prompt buffers hold
+    uint32_t maxTokens = 512;   // backbone tokens, images and text, one prompt may have
     uint32_t denoiseSteps = 4;  // num_inference_timesteps
 };
 
@@ -181,8 +181,9 @@ struct Net : public vai::NeuralNet
     vai::node::Linear velocityHead;
 
     eva::Buffer causalMask;
-    eva::Buffer imageIndex;       // the image tokens' rows
-    eva::Buffer tokenPositions;   // [T, 3], each token's MRoPE (t, h, w)
+    vai::Tensor imageIndex;       // the image tokens' rows, fed as inImageIndex
+    vai::Tensor tokenPositions;   // [T, 3], each token's MRoPE (t, h, w), fed as inPositions
+    vai::Tensor futureIds;        // [condTokens], 0, 1, ..: every row of futureTokens
 
     // What the prefill leaves for the denoise steps.
     vai::Tensor prefix;   // [prefixTokens, action.embedDim]
@@ -236,6 +237,7 @@ struct Net : public vai::NeuralNet
     , velocityHead({
           .inDim = modelCfg.hiddenDim,
           .outDim = modelCfg.actionDim,
+          .oDtype = vai::Dtype::Fp32,   // the actions' own: "shift" takes them, and outActions returns them
       })   // Euler: x + dt * v, dt the [actionDim] "scale" the loader fills
     {
         const uint32_t crossBlocks = modelCfg.crossBlocks();
@@ -251,12 +253,15 @@ struct Net : public vai::NeuralNet
         // clang-format off
         input("inTokenIds") - embedding -   "in0"/imageCopy;
         input("inImages") - visionEncoder - "src"/imageCopy;
+        input("inImageIndex") -           "index"/imageCopy;
+        input("inPositions") -            "positions"/decoder;
         imageCopy - decoder - condRows;
 
         for (size_t j = 0; j < modelCfg.deepstack.size(); ++j)
         {
             const std::string tap = "deep" + std::to_string(j);
             visionEncoder/tap - tap/decoder;
+            input("inImageIndex") - ("deepIndex" + std::to_string(j))/decoder;
         }
 
         // Every cross block attends to the same 32 conditioning tokens.
@@ -264,20 +269,20 @@ struct Net : public vai::NeuralNet
         {
             const std::string n = std::to_string(j);
             condRows - crossKv[j];
-            crossKv[j]/"K" - output("outCrossK" + n, config().oDefaultDtype);
-            crossKv[j]/"V" - output("outCrossV" + n, config().oDefaultDtype);
+            crossKv[j]/"K" - output("outCrossK" + n);
+            crossKv[j]/"V" - output("outCrossV" + n);
             input("inCrossK" + n) - ("K" + n)/actionDiT;
             input("inCrossV" + n) - ("V" + n)/actionDiT;
         }
 
         input("inState")     - stateEncoder - "in0"/catPrefix;
         input("inFutureIds") - futureTokens - "in1"/catPrefix;
-        catPrefix - output("outPrefix", config().oDefaultDtype);
+        catPrefix - output("outPrefix");
 
         input("inPrefix") -                  "in0"/catSequence;
         input("inActions") - actionEncoder - "in1"/catSequence;
         input("inActions") -                               "shift"/velocityHead;
-        catSequence - actionDiT - actionRows - actionDecoder - velocityHead - output("outActions", vai::Dtype::Fp32);
+        catSequence - actionDiT - actionRows - actionDecoder - velocityHead - output("outActions");
 
         input("inActions") - stepTable;
         stepTable - ditCond -   "cond"/actionDiT;
@@ -285,24 +290,21 @@ struct Net : public vai::NeuralNet
         stepTable - positions - "positions"/actionEncoder;
 
         // For comparing with a reference
-        // (at the working dtype: these nodes feed the rest of the net too)
-        visionEncoder - output("outImageTokens", config().oDefaultDtype);
+        // (at the working dtype, which their nodes write for the rest of the net)
+        visionEncoder - output("outImageTokens");
         for (size_t j = 0; j < modelCfg.deepstack.size(); ++j)
-            visionEncoder/("deep" + std::to_string(j)) - output("outDeep" + std::to_string(j), config().oDefaultDtype);
-        decoder.blocks[0] - output("outHidden0", config().oDefaultDtype);
-        decoder.blocks[midBlock] - output("outHiddenMid", config().oDefaultDtype);
-        condRows - output("outCond", config().oDefaultDtype);
+            visionEncoder/("deep" + std::to_string(j)) - output("outDeep" + std::to_string(j));
+        decoder.blocks[0] - output("outHidden0");
+        decoder.blocks[midBlock] - output("outHiddenMid");
+        condRows - output("outCond");
         // clang-format on
 
         causalMask = vai::createCausalMask(device(), 1);
         decoder.setCausalMask(causalMask);
 
-        imageIndex = hostBuffer(runtimeCfg.maxTokens);
-        imageCopy.setIndex(imageIndex);
-        decoder.setImageIndex(imageIndex);
-
-        tokenPositions = hostBuffer(runtimeCfg.maxTokens * 3);
-        decoder.setPositions(tokenPositions);
+        std::vector<uint32_t> rows(modelCfg.condTokens);
+        std::iota(rows.begin(), rows.end(), 0u);
+        futureIds = vai::Tensor({ modelCfg.condTokens }) << std::move(rows);
     }
 
     // Input: images [cameras, 3, imageSize, imageSize] in [-1, 1]. promptTokenIds [T],
@@ -319,8 +321,8 @@ struct Net : public vai::NeuralNet
 
         const auto& shape = images.shape();
         const uint32_t pixelsPerToken = modelCfg.patchSize * modelCfg.mergeSize;
-        VAI_ASSERT(shape.size() == 4 && shape[1] == 3);
-        VAI_ASSERT(shape[2] % pixelsPerToken == 0 && shape[3] % pixelsPerToken == 0);
+        if (shape.size() != 4 || shape[1] != 3 || shape[2] % pixelsPerToken != 0 || shape[3] % pixelsPerToken != 0)
+            throw std::invalid_argument("vla_jepa::Net::prefill: images are not [cameras, 3, H, W] of whole tokens");
 
         const uint32_t total = promptTokenIds.shape()[0];
         if (total > runtimeCfg.maxTokens)
@@ -335,57 +337,24 @@ struct Net : public vai::NeuralNet
             throw std::invalid_argument("vla_jepa::Net::prefill: the <|embodied_action|> tokens are not where the "
                                         "prompt template puts them");
 
-        sync();   // The GPU may still be reading the positions and imageIndex.
-
-        // A text token takes the next position on all three axes. An image's tokens
-        // share t, spread over h and w by their row and column of its th x tw token
-        // grid, and move the text after them on by the longer side.
-        uint32_t* pos = (uint32_t*)tokenPositions.map();
-        uint32_t* index = (uint32_t*)imageIndex.map();
         const uint32_t imageCount = shape[0];
         const uint32_t th = shape[2] / pixelsPerToken;
         const uint32_t tw = shape[3] / pixelsPerToken;
-        const uint32_t tokensPerImage = th * tw;
+        PromptLayout layout = layoutPrompt({ ids, total }, modelCfg.imageTokenId, imageCount, th, tw);
 
-        uint32_t p = 0;
-        uint32_t image = 0;
-        for (uint32_t n = 0; n < total;)
-        {
-            if (ids[n] != modelCfg.imageTokenId)
-            {
-                uint32_t* at = pos + 3 * size_t(n);
-                at[0] = at[1] = at[2] = p++;
-                ++n;
-                continue;
-            }
+        // The nodes check these sizes with VAI_ASSERT alone, which a release build drops.
+        if (layout.positions.size() != total || layout.imageRows.size() != size_t(imageCount) * th * tw)
+            throw std::logic_error("vla_jepa::Net::prefill: the prompt layout does not fit the tokens and images");
 
-            if (imageCount == image || total - n < tokensPerImage ||
-                !std::all_of(
-                    ids + n, ids + n + tokensPerImage, [&](uint32_t id) { return id == modelCfg.imageTokenId; }))
-                throw std::runtime_error("VLA-JEPA image placeholders do not match the image batch");
-
-            for (uint32_t r = 0; r < th; ++r)
-                for (uint32_t c = 0; c < tw; ++c)
-                {
-                    const uint32_t k = n + r * tw + c;
-                    uint32_t* at = pos + 3 * size_t(k);
-                    at[0] = p;
-                    at[1] = p + r;
-                    at[2] = p + c;
-                    *index++ = k;
-                }
-
-            p += std::max(th, tw);
-            n += tokensPerImage;
-            ++image;
-        }
-        if (image != imageCount)
-            throw std::runtime_error("VLA-JEPA image placeholders do not match the image batch");
+        // Setting an existing tensor keeps its buffer, so a prompt of the same size replays the recording.
+        if (!tokenPositions.isShapeOf(total, 3))
+            tokenPositions = vai::Tensor({ total, 3 });
+        tokenPositions << std::move(layout.positions);
+        if (!imageIndex.isShapeOf(layout.imageRows.size()))
+            imageIndex = vai::Tensor({ uint32_t(layout.imageRows.size()) });
+        imageIndex << std::move(layout.imageRows);
 
         visionEncoder.setGridWidth(tw * modelCfg.mergeSize);
-
-        std::vector<uint32_t> futureIds(modelCfg.condTokens);
-        std::iota(futureIds.begin(), futureIds.end(), 0u);
 
         vai::TensorRefDict outputs = std::move(debug);
         outputs.emplace("outPrefix", &prefix);
@@ -399,8 +368,10 @@ struct Net : public vai::NeuralNet
         (*this)({
             { "inImages", images },
             { "inTokenIds", promptTokenIds },
+            { "inImageIndex", imageIndex },
+            { "inPositions", tokenPositions },
             { "inState", state },
-            { "inFutureIds", vai::Tensor({ modelCfg.condTokens }).setData(futureIds.data()) },
+            { "inFutureIds", futureIds },
         }, std::move(outputs), false);
         // clang-format on
     }
@@ -440,16 +411,6 @@ struct Net : public vai::NeuralNet
     // One specialization per profile name, in profile.h; enableProfile<Name>() calls it.
     template <vai::FixedString Name>
     void defineProfileTags(vai::ProfileTagger& tag) = delete;
-
-private:
-    eva::Buffer hostBuffer(uint32_t words)
-    {
-        return device().createBuffer({
-            .size = words * sizeof(uint32_t),
-            .usage = eva::BUFFER_USAGE::STORAGE_BUFFER,
-            .reqMemProps = eva::MEMORY_PROPERTY::HOST_VISIBLE | eva::MEMORY_PROPERTY::HOST_COHERENT,
-        });
-    }
 };
 
 

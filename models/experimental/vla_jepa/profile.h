@@ -1,3 +1,10 @@
+/*=============================================================================
+  Written by   (contributor)
+  Profile      Net's profile tags, "profile0": one tag per tower and kernel shape, so
+               the same-shape nodes of a tower share a row in demo-vla_jepa --profile.
+               Net::enableProfile() hands them to the profiler.
+=============================================================================*/
+
 #ifndef EXPERIMENTAL_VLA_JEPA_PROFILE_H
 #define EXPERIMENTAL_VLA_JEPA_PROFILE_H
 

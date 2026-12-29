@@ -23,3 +23,9 @@ add_executable(test-vla_jepa-vision
     vision-test.cpp
 )
 add_dependencies(test-vla_jepa-vision production-gr00t17-shaders)
+
+# test-vla_jepa-host — the host side alone (fp16 reads, integer tensors, the prompt's MRoPE
+# positions and image rows). It makes no Vulkan instance or device.
+add_executable(test-vla_jepa-host
+    host-test.cpp
+)

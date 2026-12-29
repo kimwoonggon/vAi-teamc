@@ -204,7 +204,7 @@ inline void loadVisionWeights(
                     const size_t frame0 = ((size_t(o) * C + c) * 2) * PP + k;
                     kernel[(size_t(o) * C + c) * PP + k] = w[frame0] + w[frame0 + PP];
                 }
-        vision.patchEmbed.project["weight"] = vai::Tensor({ D, C * PP }, wDt).setFloats(std::move(kernel));
+        vision.patchEmbed.project["weight"] = vai::Tensor({ D, C * PP }, wDt) << std::move(kernel);
     }
     vision.patchEmbed.project["bias"] = vai::Tensor(ckpt[root + "patch_embed.proj.bias"], wDt);
     vision.posEmbed["table"] = vai::Tensor(ckpt[root + "pos_embed.weight"], wDt);
@@ -333,7 +333,7 @@ inline void loadWeights(Net& net, const vai::Checkpoint& ckpt)
                 loadLin(self->projOut, prefix + "attn1.to_out.0");
             }
 
-            block.norm3["scale"] = vai::Tensor({ D }, normDt).setFloats(std::vector<float>(D, 1.0f));
+            block.norm3["scale"] = vai::Tensor({ D }, normDt) << std::vector<float>(D, 1.0f);
 
             loadLin(block.ffn.fc1, prefix + "ff.net.0.proj");
             loadLin(block.ffn.fc2, prefix + "ff.net.2");
@@ -358,7 +358,7 @@ inline void loadWeights(Net& net, const vai::Checkpoint& ckpt)
         std::vector<float> actionHalf(size_t(D) * D);
         for (uint32_t o = 0; o < D; ++o)
             std::copy_n(w + size_t(o) * 2 * D, D, actionHalf.data() + size_t(o) * D);
-        net.actionEncoder.w2["weight"] = vai::Tensor({ D, D }, wDt).setFloats(std::move(actionHalf));
+        net.actionEncoder.w2["weight"] = vai::Tensor({ D, D }, wDt) << std::move(actionHalf);
     }
     loadLin(net.actionEncoder.w3, head + "action_encoder.layer3");
 
@@ -367,11 +367,11 @@ inline void loadWeights(Net& net, const vai::Checkpoint& ckpt)
     // The Euler step's dt scales the velocity: x + dt * v.
     const uint32_t A = modelCfg.actionDim;
     net.velocityHead["scale"] =
-        vai::Tensor({ A }, vai::Dtype::Fp32).setFloats(std::vector<float>(A, 1.0f / net.runtimeCfg.denoiseSteps));
+        vai::Tensor({ A }, vai::Dtype::Fp32) << std::vector<float>(A, 1.0f / net.runtimeCfg.denoiseSteps);
 
     net.stepTable["table"] =
         vai::Tensor({ net.runtimeCfg.denoiseSteps, net.stepRows(), modelCfg.action.embedDim }, vai::Dtype::Fp32)
-            .setFloats(stepTable(net, ckpt));
+        << stepTable(net, ckpt);
 }
 
 }   // namespace model::experimental::vla_jepa::lerobot

@@ -87,7 +87,7 @@ stepTable - ditCond / timeBias / positions;              // 호스트가 만든 
 
 - **`visionEncoder`**: GR00T N1.7의 Qwen3-VL 비전 타워(`models/experimental/gr00t17/groups/vision-encoder.h`)를 DeepStack 머저, `InterpPosEmbed` 노드와 함께 그대로 씁니다.
 - **`imageCopy`**([`IndexCopy`](../06-nodes.md#indexcopy))가 토큰 임베딩의 `<|image_pad|>` 행에 이미지 토큰을 덮어씁니다.
-- **`decoder`**([`groups/decoder.h`](../../../models/experimental/vla_jepa/groups/decoder.h)): causal `TransformerBlock` 28개이고, MRoPE 위치는 호스트가 토큰마다 씁니다. 블록 0, 1, 2 뒤에서 `IndexCopy`(accumulate)가 이미지 행에 DeepStack 탭을 더합니다. VLA-JEPA는 마지막 블록의 출력을 최종 RMSNorm 전에 읽으므로 그 norm은 실행하지 않습니다.
+- **`decoder`**([`groups/decoder.h`](../../../models/experimental/vla_jepa/groups/decoder.h)): causal `TransformerBlock` 28개이고, MRoPE 위치는 `prefill()`이 프롬프트를 훑어 계산한 `[토큰 수, 3]` 텐서로, 모델 입력 `inPositions`로 들어옵니다. 이미지 행 번호도 같은 방식으로 `inImageIndex`로 들어와 `imageCopy`와 DeepStack 덧셈이 함께 씁니다([`prompt-layout.h`](../../../models/experimental/vla_jepa/prompt-layout.h)). 블록 0, 1, 2 뒤에서 `IndexCopy`(accumulate)가 이미지 행에 DeepStack 탭을 더합니다. VLA-JEPA는 마지막 블록의 출력을 최종 RMSNorm 전에 읽으므로 그 norm은 실행하지 않습니다.
 - **`condRows`**([`Slice`](../06-nodes.md#slice))가 `<|embodied_action|>` 32행을 잘라냅니다. 템플릿상 이 행들은 끝에서 6토큰 앞에 있으므로 시작은 `-38`입니다. `prefill()`이 프롬프트를 확인하고 어긋나면 예외를 던집니다.
 - **`actionDiT`**, **`actionEncoder`**, **`crossKv`**: GR00T N1.7의 DiT 그룹(`models/experimental/gr00t17/groups/`)입니다. AdaLayerNorm은 블록마다 `(1 + scale, shift)`를 step table에서 받습니다.
 - **`stepTable`**([`CyclicTableReader`](../06-nodes.md#cyclictablereader)): 스텝마다 t가 고정(1000 버킷 중 0, 250, 500, 750)이므로 t에만 의존하는 계산(타임스텝 MLP, AdaLN 변조, 액션 인코더의 시간 절반, 위치 행)은 로드할 때 호스트에서 한 번 계산합니다.
@@ -170,7 +170,7 @@ const jepa::Normalizer normalizer = jepa::Normalizer::load(ckpt);
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
+cmake --build build --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision test-vla_jepa-host
 ./build/bin/demo-vla_jepa
 ```
 
@@ -182,7 +182,7 @@ Vulkan SDK를 설치하고(`VULKAN_SDK` 설정) *Developer PowerShell for VS 202
 
 ```powershell
 cmake -S . -B build -G "Ninja Multi-Config"
-cmake --build build --config Release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
+cmake --build build --config Release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision test-vla_jepa-host
 .\build\bin\Release\demo-vla_jepa.exe
 python models\experimental\vla_jepa\prepare-assets.py   # 처음 실행하기 전에
 ```
@@ -191,7 +191,7 @@ python models\experimental\vla_jepa\prepare-assets.py   # 처음 실행하기 �
 
 ```bash
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
+cmake --build build-release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision test-vla_jepa-host
 VK_ICD_FILENAMES=/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json ./build-release/bin/demo-vla_jepa
 ```
 
@@ -230,6 +230,8 @@ demo-vla_jepa [--fp32] [--verify dir] [--profile] [--repeats n] [--task text] [-
 [`lerobot-reference.py`](../../../models/experimental/vla_jepa/lerobot-reference.py)는 LeRobot의 정책, 전처리기, 후처리기, 샘플러를 그대로 CPU에서 FP32로(BF16 autocast 끔) 실행하고, 입력과 단계별 출력을 폴더에 저장합니다. `--verify`가 vAi를 이 출력과 비교하며, 어긋나면 종료 코드가 1입니다.
 [`block-test-reference.py`](../../../models/experimental/vla_jepa/block-test-reference.py)와 `test-vla_jepa-blocks`는 cross-attention DiT 블록, self-attention DiT 블록, Qwen3-VL 디코더 블록 하나씩(FP32와 FP16), 그리고 호스트 step table을 랜덤 가중치의 PyTorch와 비교합니다.
 `test-vla_jepa-vision`은 Qwen3-VL 비전 인코더만 실제 가중치로 실행해, 이미지 토큰과 DeepStack 출력을 `lerobot-reference.py`의 출력과 비교합니다. 두 이미지를 함께 넣은 경우와 이미지 0 하나만 넣은 경우를 모두 확인합니다. 비전 가중치만 읽으므로 모델 전체가 들어가지 않는 경우에도 FP32로 돌릴 수 있습니다.
+`test-vla_jepa-host`는 GPU 없이 호스트 쪽만 확인합니다. fp16 비트 패턴 65,536개의 float 변환, 정수(프롬프트 토큰, future 토큰)를 텐서에 넣고 꺼낸 값, 프롬프트에서 계산한 MRoPE 위치와 이미지 행 번호를 봅니다.
+`--verify`와 `test-vla_jepa-blocks`는 각 출력의 자료형도 확인합니다. 액션은 FP32, 나머지는 실행 모드의 기본 자료형이어야 합니다. `--verify`는 끝에서 디버그 출력을 꺼내지 않은 실행과 액션을 비트 단위로 비교합니다.
 
 ```bash
 pip install "lerobot[vla_jepa]"   # LeRobot >= 0.7.1
@@ -238,6 +240,7 @@ python models/experimental/vla_jepa/block-test-reference.py --out vla_jepa-block
 
 ./build/bin/demo-vla_jepa --verify vla_jepa-reference           # FP16
 ./build/bin/demo-vla_jepa --verify vla_jepa-reference --fp32    # FP32
+./build/bin/test-vla_jepa-host                                   # GPU 없이
 ./build/bin/test-vla_jepa-blocks vla_jepa-blocks
 ./build/bin/test-vla_jepa-vision vla_jepa-reference             # FP16
 ./build/bin/test-vla_jepa-vision vla_jepa-reference --fp32      # FP32

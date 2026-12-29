@@ -9,8 +9,9 @@ reference needs the environment lerobot-reference.py lists (LeRobot >= 0.7.1 wit
 vla_jepa extra); it downloads lerobot/VLA-JEPA-LIBERO from Hugging Face and runs LeRobot's
 policy, pre- and post-processor in FP32, and builds the random-weight block references.
 parity runs demo-vla_jepa --verify on every golden dump in FP16 and FP32, a corrupted-golden
-negative control, the determinism and device checks, test-vla_jepa-blocks and
-test-vla_jepa-vision (FP16 and FP32, on the sample golden). See python/tests/model_conformance.py.
+negative control, the determinism and device checks, test-vla_jepa-host (no GPU),
+test-vla_jepa-blocks and test-vla_jepa-vision (FP16 and FP32, on the sample golden).
+See python/tests/model_conformance.py.
 """
 
 import sys
@@ -30,7 +31,12 @@ CONFIG = {
         "external/eva",
     ],
     "allowed_subdirs": ["groups"],
-    "targets": ["demo-vla_jepa", "test-vla_jepa-blocks", "test-vla_jepa-vision"],
+    "targets": [
+        "demo-vla_jepa",
+        "test-vla_jepa-blocks",
+        "test-vla_jepa-vision",
+        "test-vla_jepa-host",
+    ],
     "demo": "demo-vla_jepa",
     "raw_args": [],
     "corrupt_golden": "sample",
@@ -103,6 +109,14 @@ CONFIG = {
         {"name": "heldout-b FP32", "golden": "heldout-b", "args": ["--fp32"]},
     ],
     "unit_tests": [
+        # The host side without a GPU: fp16 to float, integers through a Tensor, the prompt
+        # layout. It reads no reference; the runner passes a folder to every unit test, and
+        # this one ignores it.
+        {
+            "name": "host checks, no GPU (test-vla_jepa-host)",
+            "target": "test-vla_jepa-host",
+            "data": "{repo}/models/experimental/vla_jepa",
+        },
         {
             "name": "random-weight blocks (test-vla_jepa-blocks)",
             "target": "test-vla_jepa-blocks",

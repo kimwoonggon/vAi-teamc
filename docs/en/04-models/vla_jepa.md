@@ -87,7 +87,7 @@ stepTable - ditCond / timeBias / positions;              // this step's rows of 
 
 - **`visionEncoder`**: GR00T N1.7's Qwen3-VL vision tower (`models/experimental/gr00t17/groups/vision-encoder.h`), with its DeepStack mergers and its `InterpPosEmbed` node.
 - **`imageCopy`** ([`IndexCopy`](../06-nodes.md#indexcopy)) writes the image tokens over the `<|image_pad|>` rows of the token embeddings.
-- **`decoder`** ([`groups/decoder.h`](../../../models/experimental/vla_jepa/groups/decoder.h)): 28 `TransformerBlock`s, causal, with MRoPE positions the host writes per token. After blocks 0, 1 and 2 an `IndexCopy` (accumulate) adds the DeepStack taps at the image rows. VLA-JEPA reads the last block's output before the final RMSNorm, so that norm does not run.
+- **`decoder`** ([`groups/decoder.h`](../../../models/experimental/vla_jepa/groups/decoder.h)): 28 `TransformerBlock`s, causal, with MRoPE positions that `prefill()` works out from the prompt into a `[tokens, 3]` tensor, the net input `inPositions`. The image rows come in the same way as `inImageIndex`, which `imageCopy` and the DeepStack adds share ([`prompt-layout.h`](../../../models/experimental/vla_jepa/prompt-layout.h)). After blocks 0, 1 and 2 an `IndexCopy` (accumulate) adds the DeepStack taps at the image rows. VLA-JEPA reads the last block's output before the final RMSNorm, so that norm does not run.
 - **`condRows`** ([`Slice`](../06-nodes.md#slice)) takes the 32 `<|embodied_action|>` rows. The template puts them 6 tokens before the end, so the slice starts at `-38`; `prefill()` checks the prompt and throws otherwise.
 - **`actionDiT`**, **`actionEncoder`**, **`crossKv`**: GR00T N1.7's DiT groups (`models/experimental/gr00t17/groups/`). AdaLayerNorm takes each block's `(1 + scale, shift)` from the step table.
 - **`stepTable`** ([`CyclicTableReader`](../06-nodes.md#cyclictablereader)): t is fixed per step (0, 250, 500, 750 of 1000 buckets), so everything that depends only on t (timestep MLP, AdaLN modulation, the action encoder's time half, the position rows) is computed once on the host at load time.
@@ -170,7 +170,7 @@ Build `Release`: the host-side preprocessing and weight conversion are slow in a
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
+cmake --build build --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision test-vla_jepa-host
 ./build/bin/demo-vla_jepa
 ```
 
@@ -182,7 +182,7 @@ From a *Developer PowerShell for VS 2022* with the Vulkan SDK installed (`VULKAN
 
 ```powershell
 cmake -S . -B build -G "Ninja Multi-Config"
-cmake --build build --config Release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
+cmake --build build --config Release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision test-vla_jepa-host
 .\build\bin\Release\demo-vla_jepa.exe
 python models\experimental\vla_jepa\prepare-assets.py   # before the first run
 ```
@@ -191,7 +191,7 @@ python models\experimental\vla_jepa\prepare-assets.py   # before the first run
 
 ```bash
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision
+cmake --build build-release --target demo-vla_jepa test-vla_jepa-blocks test-vla_jepa-vision test-vla_jepa-host
 VK_ICD_FILENAMES=/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json ./build-release/bin/demo-vla_jepa
 ```
 
@@ -230,6 +230,8 @@ The loader converts the BF16 checkpoint tensor by tensor on the host, so host RA
 [`lerobot-reference.py`](../../../models/experimental/vla_jepa/lerobot-reference.py) runs LeRobot's own policy, pre- and post-processor and sampler in FP32 on the CPU (BF16 autocast off) and writes the inputs and every stage's output to a folder. `--verify` compares vAi with it and exits with 1 on a mismatch.
 [`block-test-reference.py`](../../../models/experimental/vla_jepa/block-test-reference.py) and `test-vla_jepa-blocks` check one cross-attention DiT block, one self-attention DiT block, one Qwen3-VL decoder block (FP32 and FP16) and the host step table against PyTorch with random weights.
 `test-vla_jepa-vision` runs the Qwen3-VL vision encoder alone with the real weights and compares its image tokens and DeepStack taps with `lerobot-reference.py`'s output, for both images together and for image 0 alone. Only the vision weights load, so it fits in FP32 where the whole model does not.
+`test-vla_jepa-host` checks the host side without a GPU: the float conversion of all 65,536 fp16 bit patterns, integers (prompt tokens, future ids) put into a tensor and read back, and the MRoPE positions and image rows worked out from the prompt.
+`--verify` and `test-vla_jepa-blocks` also check each output's dtype: FP32 for the actions, the running mode's default for the others. `--verify` ends by comparing the actions bit for bit with a run that requests no debug outputs.
 
 ```bash
 pip install "lerobot[vla_jepa]"   # LeRobot >= 0.7.1
@@ -238,6 +240,7 @@ python models/experimental/vla_jepa/block-test-reference.py --out vla_jepa-block
 
 ./build/bin/demo-vla_jepa --verify vla_jepa-reference           # FP16
 ./build/bin/demo-vla_jepa --verify vla_jepa-reference --fp32    # FP32
+./build/bin/test-vla_jepa-host                                   # no GPU
 ./build/bin/test-vla_jepa-blocks vla_jepa-blocks
 ./build/bin/test-vla_jepa-vision vla_jepa-reference             # FP16
 ./build/bin/test-vla_jepa-vision vla_jepa-reference --fp32      # FP32

@@ -10,6 +10,7 @@
                - the host-side step table (lerobot::stepTable): timestep sinusoids,
                  timestep MLP, AdaLN (scale, shift) and norm_out (shift, scale) order,
                  the action encoder's time bias and position rows
+               - the dtype each of Net's outputs is wired to come back at, FP32 and FP16
                Exits 1 when any check fails.
 
   Tolerances (picked by what the computation does, python/tests/node_check.py):
@@ -23,6 +24,7 @@
 =============================================================================*/
 
 #include "net.h"
+#include "dtype-check.h"
 #include "lerobot-weights.h"
 #include "verify.h"
 #include <cmath>
@@ -111,7 +113,7 @@ struct DitBlockNet : public NeuralNet
     , kv({ .base = base, .contextDim = 2048 })
     , block({ .base = base, .crossAttention = cross })
     {
-        input("x") - block - output("y", config().oDefaultDtype);
+        input("x") - block - output("y");
         input("cond") - "cond"/block;
         if (cross)
         {
@@ -149,7 +151,7 @@ void testDitBlock(const Checkpoint& ckpt, bool cross, Dtype dt)
                 dt);
         lin(selfAttn->projOut, "attn1.to_out.0");
     }
-    b.norm3["scale"] = Tensor({ base.embedDim }, Dtype::Fp32).setFloats(std::vector<float>(base.embedDim, 1.0f));
+    b.norm3["scale"] = Tensor({ base.embedDim }, Dtype::Fp32) << std::vector<float>(base.embedDim, 1.0f);
     lin(b.ffn.fc1, "ff.net.0.proj");
     lin(b.ffn.fc2, "ff.net.2");
 
@@ -186,21 +188,18 @@ void testDitBlock(const Checkpoint& ckpt, bool cross, Dtype dt)
 struct DecoderBlockNet : public NeuralNet
 {
     jepa::group::DecoderBlock block;
-    eva::Buffer mask, positions;
+    eva::Buffer mask;
 
-    DecoderBlockNet(const NeuralNetConfig& cfg, const TransformerConfig& base, uint32_t maxTokens)
+    DecoderBlockNet(const NeuralNetConfig& cfg, const TransformerConfig& base)
     : NeuralNet(cfg)
     , block({ .base = base })
     {
-        input("x") - block - output("y", config().oDefaultDtype);
+        input("x") - block - output("y");
         mask = createCausalMask(device(), 1);
         block.mhAttn.attn.setCausalMask(mask);
-        positions = device().createBuffer({
-            .size = maxTokens * 3 * sizeof(uint32_t),
-            .usage = eva::BUFFER_USAGE::STORAGE_BUFFER,
-            .reqMemProps = eva::MEMORY_PROPERTY::HOST_VISIBLE | eva::MEMORY_PROPERTY::HOST_COHERENT,
-        });
-        block.mhAttn.setPositions(positions);
+        input("positions") - "positions"/block.mhAttn.attn;
+        if (block.mhAttn.cacheMgr)
+            input("positions") - "positions"/ *block.mhAttn.cacheMgr;
     }
 };
 
@@ -210,11 +209,8 @@ void testDecoderBlock(const Checkpoint& ckpt, Dtype dt)
     const TransformerConfig base = jepa::ModelConfig::libero().language;
     const std::vector<float> pos = hostFloats(ckpt, p + "positions");
     const uint32_t T = uint32_t(pos.size() / 3);
-    DecoderBlockNet net({ .wDefaultDtype = dt, .oDefaultDtype = dt }, base, T);
-
-    uint32_t* at = (uint32_t*)net.positions.map();
-    for (size_t i = 0; i < pos.size(); ++i)
-        at[i] = uint32_t(pos[i]);
+    DecoderBlockNet net({ .wDefaultDtype = dt, .oDefaultDtype = dt }, base);
+    Tensor positions = Tensor({ T, 3 }) << std::vector<uint32_t>(pos.begin(), pos.end());
 
     auto& b = net.block;
     b.norm1["scale"] = Tensor(ckpt[p + "input_layernorm.weight"], Dtype::Fp32);
@@ -234,7 +230,7 @@ void testDecoderBlock(const Checkpoint& ckpt, Dtype dt)
     b.ffn.out["weight"] = Tensor(ckpt[p + "mlp.down_proj.weight"], dt);
 
     Tensor y;
-    net({ { "x", input(ckpt, p + "x") } }, { { "y", &y } });
+    net({ { "x", input(ckpt, p + "x") }, { "positions", positions } }, { { "y", &y } });
     const std::string name = std::string("Qwen3-VL decoder block") + (dt == Dtype::Fp16 ? " FP16" : " FP32");
     if (dt == Dtype::Fp16)
         compare(name, jepa::toFloats(y), hostFloats(ckpt, p + "out"), 0.0, 1e-2 * maxAbs(hostFloats(ckpt, p + "out")),
@@ -249,6 +245,14 @@ void testStepTable(const Checkpoint& ckpt)
     jepa::Net net({ .wDefaultDtype = Dtype::Fp32, .oDefaultDtype = Dtype::Fp32 }, jepa::ModelConfig::libero());
     const std::vector<float> got = jepa::lerobot::stepTable(net, ckpt);
     compare("step table (host)", got, hostFloats(ckpt, "step_table"), 1e-5, 1e-5);
+}
+
+// Net's outputs come back at the dtype their nodes are set to write, in either mode.
+void testWiredDtypes(Dtype dt)
+{
+    printf("-- output dtypes of an %s net\n", jepa::dtypeName(dt));
+    jepa::Net net({ .wDefaultDtype = dt, .oDefaultDtype = dt }, jepa::ModelConfig::libero());
+    allPassed = jepa::checkWiredDtypes(net) && allPassed;
 }
 
 }   // namespace
@@ -266,6 +270,8 @@ int main(int argc, char** argv)
         const Checkpoint ckpt(argv[1]);
         printf("=== VLA-JEPA unit checks against PyTorch, random weights ===\n");
         testStepTable(ckpt);
+        for (Dtype dt : { Dtype::Fp32, Dtype::Fp16 })
+            testWiredDtypes(dt);
         for (Dtype dt : { Dtype::Fp32, Dtype::Fp16 })
         {
             inputDtype = dt;

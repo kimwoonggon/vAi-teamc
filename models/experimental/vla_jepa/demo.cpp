@@ -24,6 +24,7 @@
 =============================================================================*/
 
 #include "net.h"
+#include "dtype-check.h"
 #include "profile.h"
 #include "lerobot-weights.h"
 #include "processing.h"
@@ -36,10 +37,12 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace vai;
@@ -169,10 +172,10 @@ int run(Options options)
     const uint32_t promptLength = uint32_t(ids.size());
     const std::vector<float> state = normalizer.normalizeState(stateRaw);
 
-    Tensor inImages = Tensor({ modelCfg.cameras, 3, S, S }).setFloats(pixels);
-    Tensor promptTokenIds = Tensor({ promptLength }).setData(ids.data());
-    Tensor inState = Tensor({ 1, modelCfg.stateDim }).setFloats(state);
-    Tensor actions = Tensor({ chunk, actionDim }).setFloats(noise);
+    Tensor inImages = Tensor({ modelCfg.cameras, 3, S, S }) << pixels;
+    Tensor promptTokenIds = Tensor({ promptLength }) << ids;
+    Tensor inState = Tensor({ 1, modelCfg.stateDim }) << state;
+    Tensor actions = Tensor({ chunk, actionDim }) << noise;
 
     // Warm-up
     net.prefill(inImages, promptTokenIds, inState);
@@ -185,7 +188,7 @@ int run(Options options)
         net.prefill(inImages, promptTokenIds, inState);
         printf("\n--- GPU profile: prefill ---\n");
         net.printProfile();
-        actions = Tensor({ chunk, actionDim }).setFloats(noise);
+        actions = Tensor({ chunk, actionDim }) << noise;
         net.decode(&actions);
         printf("\n--- GPU profile: %u denoise steps ---\n", net.runtimeCfg.denoiseSteps);
         net.printProfile();
@@ -203,7 +206,7 @@ int run(Options options)
         net.sync();
         const double p = msSince(t0);
 
-        actions = Tensor({ chunk, actionDim }).setFloats(noise);
+        actions = Tensor({ chunk, actionDim }) << noise;
         const auto t1 = std::chrono::steady_clock::now();
         net.decode(&actions);
         result = jepa::toFloats(actions);   // downloads, so the GPU is done
@@ -250,6 +253,7 @@ int run(Options options)
 
     // The same chunk again, every stage read back
     printf("\n=== Comparison with %s (%s) ===\n", options.verifyDir.c_str(), fp16 ? "FP16" : "FP32");
+    verifier->require(jepa::checkWiredDtypes(net));
     verifier->checkPixels(pixels);
     verifier->checkPrompt(ids);
     verifier->checkState(state);
@@ -265,6 +269,23 @@ int run(Options options)
                     { "outHiddenMid", &hiddenMid },
                     { "outCond", &cond },
                 });
+    for (auto [name, tensor] : std::initializer_list<std::pair<const char*, const Tensor*>>{
+             { "outImageTokens", &imageTok },
+             { "outDeep0", &deep0 },
+             { "outDeep1", &deep1 },
+             { "outDeep2", &deep2 },
+             { "outHidden0", &hidden0 },
+             { "outHiddenMid", &hiddenMid },
+             { "outCond", &cond },
+             { "outPrefix", &net.prefix },
+         })
+        verifier->require(jepa::printDtypeRow(std::string("returned dtype ") + name, tensor->dtype(), options.dtype));
+    for (size_t j = 0; j < net.crossK.size(); ++j)
+    {
+        const std::string n = std::to_string(j);
+        verifier->require(jepa::printDtypeRow("returned dtype outCrossK" + n, net.crossK[j].dtype(), options.dtype));
+        verifier->require(jepa::printDtypeRow("returned dtype outCrossV" + n, net.crossV[j].dtype(), options.dtype));
+    }
     verifier->check("image tokens", "image_tokens", jepa::toFloats(imageTok), 1e-4, 2e-2);
     verifier->check("deepstack 0", "deepstack0", jepa::toFloats(deep0), 1e-4, 2e-2);
     verifier->check("deepstack 1", "deepstack1", jepa::toFloats(deep1), 1e-4, 2e-2);
@@ -275,7 +296,7 @@ int run(Options options)
     if (verifier->has("dit_prefix"))
         verifier->check("DiT prefix [33]", "dit_prefix", jepa::toFloats(net.prefix), 1e-5, 5e-3);
 
-    actions = Tensor({ chunk, actionDim }).setFloats(noise);
+    actions = Tensor({ chunk, actionDim }) << noise;
     std::vector<std::vector<float>> afterStep;
     net.rewind();
     for (uint32_t k = 0; k < net.runtimeCfg.denoiseSteps; ++k)
@@ -283,8 +304,15 @@ int run(Options options)
         net.denoise(&actions);
         afterStep.push_back(jepa::toFloats(actions));
     }
+    verifier->require(jepa::printDtypeRow("returned dtype outActions", actions.dtype(), Dtype::Fp32));
     verifier->checkSteps(afterStep);
     verifier->checkActions(result, robot);   // of the timed run above
+
+    // Once more without the debug outputs: asking for them must not change a bit of the chunk.
+    net.prefill(inImages, promptTokenIds, inState);
+    actions = Tensor({ chunk, actionDim }) << noise;
+    net.decode(&actions);
+    verifier->checkBits("debug outputs off = on", jepa::toFloats(actions), afterStep.back());
     return verifier->finish() ? 0 : 1;
 }
 

@@ -102,9 +102,9 @@ struct VisionNet : public NeuralNet
       })
     {
         // clang-format off
-        input("inImages") - visionEncoder - output("outImageTokens", config().oDefaultDtype);
+        input("inImages") - visionEncoder - output("outImageTokens");
         for (size_t j = 0; j < modelCfg.deepstack.size(); ++j)
-            visionEncoder/("deep" + std::to_string(j)) - output("outDeep" + std::to_string(j), config().oDefaultDtype);
+            visionEncoder/("deep" + std::to_string(j)) - output("outDeep" + std::to_string(j));
         // clang-format on
     }
 
@@ -117,7 +117,7 @@ struct VisionNet : public NeuralNet
         Tensor imageTok, deep0, deep1, deep2;
         // clang-format off
         NeuralNet::operator()({
-            { "inImages", Tensor({ images, 3, S, S }).setFloats(pixels) },
+            { "inImages", Tensor({ images, 3, S, S }) << pixels },
         }, {
             { "outImageTokens", &imageTok },
             { "outDeep0", &deep0 },
