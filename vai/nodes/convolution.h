@@ -3200,11 +3200,13 @@ public:
 
         vai::ResidualOrder residualOrder = vai::ResidualOrder::AfterActivation;
         vai::ActType actType = vai::ActType::None;
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     };
 
     Convolution(Config config);
     void prepare() override;
     void run(eva::CommandBuffer cmdBuff) override;
+    vai::DtypeKnob& oDtype() { return oDtype_; }
 
     // The weight loader filled "bias" / "scale"; fixed once the weights are up.
     bool hasBias() const { return (*this)["bias"].validShape(); }
@@ -3347,6 +3349,9 @@ private:
 
 public:
     Config config_;
+
+private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
 };
 
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -4887,19 +4892,19 @@ inline Convolution::Convolution(Config config)
     VAI_ASSERT(config_.kernelSize != 0u && config_.kernelSize % 2u != 0u);
     VAI_ASSERT(config_.stride != 0u);
     VAI_ASSERT(config_.actType < vai::ActType::Max);
-    addSlot("out0", NodeSlot::Output);
-    addSlot("in0", NodeSlot::Input);
-    addSlot("weight", NodeSlot::Persistent);
-    addSlot("bias", NodeSlot::Persistent);
-    addSlot("scale", NodeSlot::Persistent);
-    addSlot("residual", NodeSlot::Input);
+    addSlot("out0");
+    addSlot("in0");
+    addSlot("weight");
+    addSlot("bias");
+    addSlot("scale");
+    addSlot("residual");
 
     // Path-specific scratch tensors are assigned only when the selected plan
     // needs them. Registering the slots here keeps slot ownership in the
     // constructor without allocating inactive storage.
-    addSlot("winV", NodeSlot::Temporary);
-    addSlot("winM", NodeSlot::Temporary);
-    addSlot("split", NodeSlot::Temporary);
+    addSlot("winV");
+    addSlot("winM");
+    addSlot("split");
 }
 
 inline Workload Convolution::makeWorkload()

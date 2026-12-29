@@ -136,8 +136,8 @@ struct Net : public vai::NeuralNet
     vai::node::TopKSampling topkSampling;
 
     eva::Buffer causalMask;
-    eva::Buffer imageIndex;       // the image tokens' rows in this forward
-    eva::Buffer tokenPositions;   // [T, 3], each token's MRoPE (t, h, w)
+    vai::Tensor imageIndex;       // the image tokens' rows in this forward, fed as inImageIndex
+    vai::Tensor tokenPositions;   // [T, 3], each token's MRoPE (t, h, w), fed as inPositions
 
     Net(const vai::NeuralNetConfig& netCfg, const ModelConfig& modelCfg, const RuntimeConfig& runtimeCfg = {})
     : NeuralNet(netCfg)
@@ -169,24 +169,20 @@ struct Net : public vai::NeuralNet
         // clang-format off
         input("inTokenIds") - embedding -   "in0"/imageCopy;
         input("inImages") - visionEncoder - "src"/imageCopy;
+        input("inImageIndex") -             "index"/imageCopy;
         imageCopy - decoder - lmHead - topkSampling - output("nextTokenId");
+        input("inPositions") - "positions"/decoder;
 
         for (size_t j = 0; j < modelCfg.deepstack.size(); ++j)
         {
             const std::string tap = "deep" + std::to_string(j);
             visionEncoder/tap - tap/decoder;
+            input("inImageIndex") - ("deepIndex" + std::to_string(j))/decoder;
         }
         // clang-format on
 
         causalMask = vai::createCausalMask(device(), 1);
         decoder.setCausalMask(causalMask);
-
-        imageIndex = hostBuffer(maxRuntimeContext);
-        imageCopy.setIndex(imageIndex);
-        decoder.setImageIndex(imageIndex);
-
-        tokenPositions = hostBuffer(maxRuntimeContext * 3);
-        decoder.setPositions(tokenPositions);
 
         visionEncoder.setGridWidth(visionEncoder.patchesPerSide);
     }
@@ -214,26 +210,25 @@ struct Net : public vai::NeuralNet
             VAI_ASSERT(shape[2] == runtimeCfg.imageSize && shape[3] == runtimeCfg.imageSize);
         }
 
-        sync();   // The GPU may still be reading the positions and imageIndex.
-
         // A text token takes the next position on all three axes. An image's tokens
         // share t, spread over h and w by their row and column of its th x tw token
         // grid, and move the text after them on by the longer side.
         const uint32_t* ids = static_cast<const uint32_t*>(promptTokenIds.hostData());
-        uint32_t* pos = (uint32_t*)tokenPositions.map();
-        uint32_t* rows = (uint32_t*)imageIndex.map();
+        std::vector<std::array<uint32_t, 3>> pos(total);
         uint32_t p = nextPosition_;
         uint32_t image = 0;
         const uint32_t pixelsPerToken = modelCfg.patchSize * modelCfg.mergeSize;
         const uint32_t th = imageCount > 0 ? shape[2] / pixelsPerToken : 0;
         const uint32_t tw = imageCount > 0 ? shape[3] / pixelsPerToken : 0;
         const uint32_t tokensPerImage = th * tw;
+        std::vector<uint32_t> rows(size_t(imageCount) * tokensPerImage);
+        uint32_t* row = rows.data();
 
         for (uint32_t n = 0; n < total;)
         {
             if (ids[n] != modelCfg.imageTokenId)
             {
-                pos[3 * n] = pos[3 * n + 1] = pos[3 * n + 2] = p++;
+                pos[n] = { p, p, p++ };
                 ++n;
                 continue;
             }
@@ -247,10 +242,8 @@ struct Net : public vai::NeuralNet
                 for (uint32_t c = 0; c < tw; ++c)
                 {
                     const uint32_t k = n + r * tw + c;
-                    pos[3 * k] = p;
-                    pos[3 * k + 1] = p + r;
-                    pos[3 * k + 2] = p + c;
-                    *rows++ = k;
+                    pos[k] = { p, p + r, p + c };
+                    *row++ = k;
                 }
 
             p += std::max(th, tw);
@@ -260,6 +253,15 @@ struct Net : public vai::NeuralNet
 
         if (image != imageCount)
             throw std::runtime_error("Qwen3-VL image placeholders do not match the image batch");
+        if (!tokenPositions.isShapeOf(total, 3))
+            tokenPositions = vai::Tensor({ total, 3 });
+        tokenPositions << std::move(pos);
+        if (imageCount > 0)
+        {
+            if (!imageIndex.isShapeOf(rows.size()))
+                imageIndex = vai::Tensor({ uint32_t(rows.size()) });
+            imageIndex << std::move(rows);
+        }
 
         nextPosition_ = p;
         step(images, promptTokenIds, nextTokenId);
@@ -270,9 +272,10 @@ struct Net : public vai::NeuralNet
     {
         VAI_ASSERT(inoutTokenId);
 
-        sync();   // The GPU may still be reading the positions.
-        uint32_t* pos = (uint32_t*)tokenPositions.map();
-        pos[0] = pos[1] = pos[2] = nextPosition_++;
+        const uint32_t p = nextPosition_++;
+        if (!tokenPositions.isShapeOf(1, 3))
+            tokenPositions = vai::Tensor({ 1, 3 });
+        tokenPositions << std::vector{ p, p, p };
 
         step({}, *inoutTokenId, inoutTokenId);
     }
@@ -290,17 +293,6 @@ struct Net : public vai::NeuralNet
     void defineProfileTags(vai::ProfileTagger& tag) = delete;
 
 private:
-    eva::Buffer hostBuffer(uint32_t words)
-    {
-        return device().createBuffer({
-            .size = words * sizeof(uint32_t),
-            .usage = eva::BUFFER_USAGE::STORAGE_BUFFER,
-            .reqMemProps =
-                eva::MEMORY_PROPERTY::DEVICE_LOCAL | eva::MEMORY_PROPERTY::HOST_VISIBLE |
-                eva::MEMORY_PROPERTY::HOST_COHERENT,
-        });
-    }
-
     // Each call continues after the cached tokens: the caches advance their counts on the GPU.
     void step(const vai::Tensor& inImages, const vai::Tensor& inTokenIds, vai::Tensor* nextTokenId)
     {
@@ -308,9 +300,12 @@ private:
 
         vai::TensorRefDict outputs = { { "nextTokenId", nextTokenId } };
 
-        vai::TensorDict inputs = { { "inTokenIds", inTokenIds } };
+        vai::TensorDict inputs = { { "inTokenIds", inTokenIds }, { "inPositions", tokenPositions } };
         if (inImages.validShape())
+        {
             inputs.emplace("inImages", inImages);
+            inputs.emplace("inImageIndex", imageIndex);
+        }
 
         (*this)(std::move(inputs), std::move(outputs), false);
     }

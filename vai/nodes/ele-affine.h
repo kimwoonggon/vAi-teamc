@@ -50,18 +50,21 @@ public:
 
     struct Config
     {
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     } config_;
 
     EleAffine();
     EleAffine(Config config);
     void prepare() override;
     void run(eva::CommandBuffer cmdBuff) override;
+    vai::DtypeKnob& oDtype() { return oDtype_; }
 
     // The loader filled it, or the graph wires it.
     bool hasScale() const { return (*this)["scale"].validShape(); }
     bool hasShift() const { return (*this)["shift"].validShape(); }
 
 private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
     PipeParams pipeParams;
 };
 
@@ -114,10 +117,10 @@ inline EleAffine::EleAffine()
 inline EleAffine::EleAffine(Config config)
 : config_(config)
 {
-    addSlot("out0", NodeSlot::Output);
-    addSlot("in0", NodeSlot::Input);
-    addSlot("scale", NodeSlot::PersistentOrInput);
-    addSlot("shift", NodeSlot::PersistentOrInput);
+    addSlot("out0");
+    addSlot("in0");
+    addSlot("scale");
+    addSlot("shift");
 }
 
 inline void EleAffine::prepare()

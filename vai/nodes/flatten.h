@@ -23,15 +23,15 @@ public:
 
 inline Flatten::Flatten()
 {
-    addSlot("in0", NodeSlot::Input);
-    addSlot("out0", NodeSlot::Output);
+    addSlot("in0");
+    addSlot("out0");
 }
 
 inline void Flatten::prepare()
 {
     VAI_ASSERT((*this)["in0"].validShape());
     const Tensor& inTen = (*this)["in0"];
-    (*this)["out0"] = inTen.reshape({static_cast<uint32_t>(inTen.numElements())});
+    (*this)["out0"] = inTen.reshape({ static_cast<uint32_t>(inTen.numElements()) });
 }
 
 }   // namespace vai::node

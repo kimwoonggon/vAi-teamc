@@ -12,9 +12,9 @@ A model call starts in `NeuralNet`, but storing connection information and choos
 |---|---|
 | `NeuralNet` | Manage named input and output boundaries, sort nodes, select active inputs, prepare resources, and record, submit, and synchronize GPU commands |
 | `Node` | Define and look up named slots, prepare operations with `prepare()`, and record GPU commands with `run(cmd)` |
-| `NodeSlot` | Store the slot type, parent node, list of connected peer slots, and current `Tensor` value |
+| `NodeSlot` | Store the parent node and the `Wire` that connected slots share (current `Tensor` value and connection information) |
 | `InputNode` | Pass external input to a graph output slot |
-| `OutputNode` | Retain a reached graph output as a separate handle and record whether it was reached |
+| `OutputNode` | Keep a reached graph output as a separate handle in `cachedOutput_` |
 | `NodeFlow`, `NodeGroup` | Describe connections with `-` and `/`; groups expose internal slots under external names |
 | `GraphController` | Determine which nodes to include in command recording based on active inputs and Gate branches |
 
@@ -26,25 +26,28 @@ A `NodeSlot` is a connection point in the graph, and a `Tensor` is the data hand
 
 ```cpp
 class NodeSlot {
-public:
-    enum Type { Input, Output, Temporary, Persistent, PersistentOrInput };
+    struct Wire {
+        Tensor tensor;                    // Tensor handle the connected slots all see
+        NodeSlot* from = nullptr;         // Slot that gives the value
+        std::vector<NodeSlot*> to;        // Slots that take the value
+        const Node* lastUser = nullptr;   // tensor is cleared after this node is recorded; nullptr: it stays
+    };
 
-private:
-    Type type_;                          // Slot role
-    Node& parent_;                       // Parent node
-    std::vector<NodeSlot*> connections_; // Connected peer slots (non-owning pointers)
-    Tensor value_;                       // Current Tensor handle in the slot
+    Node& parent_;                        // Parent node
+    std::shared_ptr<Wire> wire_;          // Connected slots point to the same Wire
 };
 ```
 
-Slots are added with `addSlot(name, type)` in a `Node` subclass constructor. Adding a slot with the same name again does not create a duplicate because it uses `try_emplace`. `slot()` and `operator[]` throw a `std::map::at()` exception if the name does not exist.
+An unconnected slot has a `Wire` of its own.
 
-For a `PersistentOrInput` slot, `type()` returns a different type depending on whether the slot is connected. It is `Persistent` without a connection and `Input` with one. Buffer preparation and cleanup after recording work from this value.
+Slots are added with `addSlot(name)` in a `Node` subclass constructor. Adding a slot with the same name again does not create a duplicate because it uses `try_emplace`. `slot()` and `operator[]` throw a `std::map::at()` exception if the name does not exist.
+
+`fromSlot()` returns the slot that gives this slot its value, or `nullptr` if there is none. `toSlots()` returns the slots this slot gives its value to. Sorting and execution path selection work from this direction.
 
 ### 2.2 Common rules
 
-- **Allowed connections**: `NodeSlot::connect(a, b)` allows a connection only when `a` is `Output` and `b` is `Input` or `PersistentOrInput` (`NodeSlot::connectable()`).
-- **Slot values**: Slots hold `Tensor` handles. Connecting an `Output` to an `Input` passes the handle without copying data.
+- **Connection checks**: `NodeSlot::connect(a, b)` does not check slot roles. The value flows from `a` to `b`. Connecting two or more outputs to one input slot throws an exception.
+- **Slot values**: Connected slots share one `Tensor` handle. A tensor a node prepares in its output slot is visible right away in the connected input slots.
 
 ## 3. Connections
 
@@ -52,9 +55,9 @@ For a `PersistentOrInput` slot, `type()` returns a different type depending on w
 
 `NeuralNet::input(name)` returns a named `InputNode`, and `NeuralNet::output(name)` returns a named `OutputNode`. Both use `std::map::try_emplace()` internally: the first call creates a boundary, and subsequent calls with the same name return the existing one.
 
-`InputNode` has `in0` (`Input`) and `out0` (`Output`) slots, and `OutputNode` has only an `in0` (`Input`) slot.
+`InputNode` has `in0` and `out0` slots, and `OutputNode` has only an `in0` slot.
 
-External inputs are assigned to the corresponding `InputNode`'s `in0` and passed to `out0` in `InputNode::prepare()`. Between ordinary nodes, output slot values propagate to connected input slots. `OutputNode::run()` moves the reached `in0` value to `cachedOutput_` and sets `reached_`.
+External inputs are assigned to the corresponding `InputNode`'s `in0` and passed to `out0` in `InputNode::prepare()`. From there on, connected slots see the same `Tensor`. `OutputNode::prepare()` copies the handle in a reached `in0` to `cachedOutput_`, which keeps it until the next recording. For an output the recording does not reach, `cachedOutput_` is empty.
 
 ### 3.2 `NodeSlot::connect()` and disconnection
 
@@ -65,7 +68,7 @@ NodeSlot::connect(producer.slot("out0"), consumer.slot("in0"));
 NodeSlot::disconnect(producer.slot("out0"), consumer.slot("in0"));
 ```
 
-`connect()` checks the slot types and stores the peer `NodeSlot*` in both `connections_` lists. It does not add duplicate connections in the same direction. `disconnect()` removes the peer pointer from both lists. Neither function updates the graph reanalysis or command buffer re-recording flags.
+`connect(a, b)` makes `b` point to the `Wire` of `a` and records the two slots in that `Wire`'s `from` and `to`. It does not add duplicate connections in the same direction. `disconnect(a, b)` removes `b` from `to` and gives `b` a new `Wire`. Neither function updates the graph reanalysis or command buffer re-recording flags.
 
 ### 3.3 The `-` and `/` operators
 
@@ -77,7 +80,7 @@ The connection operators used in model code also end up calling `NodeSlot::conne
 
 ### 3.4 Pointers and object lifetime
 
-`connections_`, `sortedNodes_`, and slots exposed by `NodeGroup` use non-owning pointers. If a node or slot changes address or is destroyed, the connection information may become invalid.
+`sortedNodes_` and slots exposed by `NodeGroup` use non-owning pointers. If a node or slot changes address or is destroyed, this information may become invalid. A `Wire` is owned by its connected slots together, and when a slot is destroyed its destructor disconnects it.
 
 The `Node` constructor stores a non-owning pointer to the current `NeuralNet` through `NeuralNet::current()`. The `NeuralNet` constructor sets the thread-local `currentNet_`, but the destructor does not reset it. Do not access this pointer after the model is destroyed.
 
@@ -85,9 +88,9 @@ The `Node` constructor stores a non-owning pointer to the current `NeuralNet` th
 
 Connecting slots determines which nodes exchange tensors. When commands are recorded, a node that produces an input must be processed before the nodes that use that input. `sortNodes()` follows the connection information to determine this order.
 
-`NeuralNet::sortNodes()` starts from **all input boundaries** and follows each node's `Output` slot connections with DFS. It computes incoming degrees for the reached nodes and edges, performs a topological sort with **Kahn's algorithm**, and stores the result in `sortedNodes_`. If the number of sorted nodes differs from the number visited, it raises a cycle error.
+`NeuralNet::sortNodes()` starts from **all input boundaries** and follows each slot's outgoing connections (`toSlots()`) with DFS. It computes incoming degrees for the reached nodes and edges, performs a topological sort with **Kahn's algorithm**, and stores the result in `sortedNodes_`. If the number of sorted nodes differs from the number visited, it raises a cycle error.
 
-The sort includes all nodes reachable from input boundaries, regardless of whether they are used for an output. After the topological sort, `GraphController::build(sortedNodes_, totalInputs)` runs and checks for multiple producers on input slots that are not Gate merges. If the weight loader also filled in a value for a connected `PersistentOrInput` slot, an exception is thrown.
+The sort includes all nodes reachable from input boundaries, regardless of whether they are used for an output. After the topological sort, `GraphController::build(sortedNodes_, totalInputs)` runs.
 
 `sortNodes()` analyzes only the structure; weight preparation and command buffer recording are done separately in later steps.
 
@@ -103,7 +106,7 @@ The sorted list contains every node reachable from the model inputs. Which of th
 
 `GraphController::build()` reads the sorted graph and computes the Gate branches that reach each node and the **minimal combinations of active inputs** needed to execute it. There can be up to 64 Gates and up to 64 input boundaries.
 
-When recording a command buffer, `beginRecord(activeInputs)` incorporates each Gate's current `isOpen()` state and the inputs supplied for this call. `prepare()` and `run(cmd)` are called for a node only when `hasNeedsFed(nodeIdx)` is `true`.
+When recording a command buffer, `beginRecord()` incorporates each Gate's current `isOpen()` state and whether each input node's `in0` holds a tensor. `prepare()` and `run(cmd)` are called for a node only when `hasNeedsFed(nodeIdx)` is `true`.
 
 If an input slot has no producer connection at all, that slot is excluded from `GraphController`'s input dependency combinations.
 

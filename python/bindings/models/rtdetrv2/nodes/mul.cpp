@@ -10,9 +10,8 @@ static void bindMul(nb::module_& m)
         m,
         "MulNode",
         "RT-DETRv2 element-wise multiply with broadcasting. out0 = in0 * in1; axes align "
-        "from the right and each pair must match or be 1. in0 and in1 share a dtype. "
-        "With constant_in1, in1 is a parameter slot set before the first forward.",
-        field("constant_in1", &C::constantIn1));
+        "from the right and each pair must match or be 1. in0 and in1 share a dtype.",
+        field("o_dtype", &C::oDtype));
 }
 PYVAI_MODEL_NODE_BINDING(rtdetrv2, bindMul);
 

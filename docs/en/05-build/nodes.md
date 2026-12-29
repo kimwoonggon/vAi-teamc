@@ -16,11 +16,20 @@ First, define the values to compute and the supported input conditions. These co
 | Slot names | Inputs and outputs to connect in the graph | Input `in0`, output `out0` |
 | Shape | Meaning of each axis and supported sizes | Input and output have the same shape |
 | dtype | Supported input and output storage formats | FP32 and FP16 |
-| Configuration | Values to set when creating the `Node` | Activation function `actType`, in-place operation `inPlace` |
+| Configuration | Values to set when creating the `Node` | Activation function `actType`, in-place operation `inPlace`, output dtype `oDtype` |
 
 Document any restrictions on rank, dimension sizes, or alignment. For example, an operation that normalizes only the last dimension should specify that axis and the size of its weights.
 
-Configuration is set when the `Node` is created. The actual input shape and `dtype` are read in `prepare()`. The output `dtype` is not part of the `Node` configuration. `prepare()` takes the model's default output `dtype` from `oDefaultDtype()`. When only one `Node` has to output a different `dtype`, the model sets it in its `tuneDtypes<Name>()` with `tune(node.oDtype(), dtype)`, and the `Node` reads it as `oDtype_`. A weight's `dtype` is not configured either: it is read from the `Tensor` in the slot.
+Configuration is set when the `Node` is created. The actual input shape and `dtype` are read in `prepare()`. A weight's `dtype` is not configured: it is read from the `Tensor` in the slot.
+
+The output `dtype` depends on the kind of `Node`.
+
+| `Node` | Output `dtype` |
+|---|---|
+| A `Node` that computes values | `oDtype` in the configuration. When it is not set, `oDefaultDtype()`, the model's default output `dtype` |
+| A `Node` that only moves values, an in-place operation | The input's `dtype`. `Permute` can change it with `oDtype` in the configuration |
+
+For a `Node` that computes values, the model can also set the output `dtype` in its `tuneDtypes<Name>()` with `tune(node.oDtype(), dtype)`, which takes precedence over the configuration. The `Node` reads the resulting value as `oDtype_`.
 
 The following example declares a `Node` configured for ReLU as a model member. It leaves `inPlace` at its default value of `false`.
 ```cpp
@@ -51,13 +60,16 @@ public:
     struct Config {
         vai::ActType actType = vai::ActType::None;
         bool inPlace = false;
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     } config_;
 
     Activation(Config config);
     void prepare() override;
     void run(eva::CommandBuffer cmdBuff) override;
+    vai::DtypeKnob& oDtype() { return oDtype_; }
 
 private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
     PipeParams pipeParams;
 };
 
@@ -65,12 +77,12 @@ private:
 inline Activation::Activation(Config config)
 : config_(config)
 {
-    addSlot("out0", NodeSlot::Output);
-    addSlot("in0", NodeSlot::Input);
+    addSlot("out0");
+    addSlot("in0");
 }
 ```
 
-The constructor stores the configuration and registers slots. The meaning of each slot kind is described in [Node: Slots and tensors](../03-usage/node.md#1-slots-and-tensors). The default ReLU path needs `in0` and `out0`.
+The constructor stores the configuration and registers slots by name. The role of each slot is described in [Node: Slots and tensors](../03-usage/node.md#1-slots-and-tensors). The default ReLU path needs `in0` and `out0`.
 
 <a id="3-compute-values-in-the-kernel"></a>
 
@@ -133,13 +145,12 @@ Each thread handles one element. `local_size_x = 256` is the number of threads i
 ```cpp
 inline void Activation::prepare()
 {
-    const Dtype oDtype = (oDtype_ == Dtype::None) ? oDefaultDtype() : oDtype_;
     const Tensor& inTen = (*this)["in0"];
     VAI_ASSERT(inTen.validShape());
 
     const Dtype iDtype = inTen.dtype();
-    if (config_.inPlace)   // in-place reads and writes the same buffer
-        VAI_ASSERT(oDtype == iDtype);
+    VAI_ASSERT(!config_.inPlace || oDtype_ == Dtype::None);   // out0 is in0, at its dtype
+    const Dtype oDtype = config_.inPlace ? iDtype : (oDtype_ == Dtype::None) ? oDefaultDtype() : oDtype_;
 
     const PipeParams p = { .iDtype = iDtype };
     if (!pipe || p != pipeParams)
@@ -155,11 +166,25 @@ inline void Activation::prepare()
             descSet = gVaiDestSetPool(pipe.descSetLayout(0));
     }
 
-    (*this)["out0"] = config_.inPlace ? inTen : Tensor(inTen.shape(), oDtype);
+    if (config_.inPlace)
+        (*this)["out0"] = inTen;
+    else
+        (*this)["out0"] = Tensor(inTen.shape(), oDtype);
 }
 ```
 
-`(*this)["in0"]` reads the input, and the output shape and dtype are assigned to `out0`. The engine assigns GPU buffers to output and temporary tensors and then calls `run()`, so the new output's buffer is used in `run()`.
+`(*this)["in0"]` reads the input, and `out0` is given the output shape and dtype. The engine calls `prepare()` on every node first, then assigns GPU buffers and calls `run()` node by node, so input and output buffers are used in `run()`.
+
+`prepare()` assigns a tensor to a slot.
+
+| Tensor assigned | When to use it |
+|---|---|
+| `Tensor(shape, dtype)` | New outputs and workspaces. The engine assigns the buffer |
+| An existing tensor | Passing it on, as is or with a different shape or offset |
+
+An input slot connected to a preceding node is not changed. Connected slots share one tensor, so the inputs of other nodes reading the same value would change too.
+
+A slot that was empty when recording started is cleared after the last node that uses its value is recorded. A slot that held a value keeps it, so a weight is also replaced with a rearranged one by assigning, as in `(*this)["weight"] = packed`.
 
 A pipeline is a GPU execution object that combines a kernel with its specialization settings. Pass the kernel name and specialization constants to `pipelinePool().request()`. The pool reuses pipelines for identical requests. The kernel name is the file name without the extension. For example, request `activation.comp` as `"activation"`. This form looks up kernels included in vAi. For a kernel you wrote yourself, also pass the folder containing the compiled `.spv` file as the first argument (`pipelinePool().request(folder, "kernel name", {...})`).
 
@@ -283,7 +308,7 @@ const float* result = y.getData<float>();
 
 ### 6.1 Weights, caches, and conditional slots
 
-The shape and dtype of a `Persistent` `Tensor` are set in the constructor or weight loader. Before the first `prepare()`, the engine assigns GPU buffers and uploads values from the CPU. A cache that requires initial values is filled with them before use.
+The shape and dtype of a `Tensor` kept between recordings (weights, caches) are set in the constructor or weight loader. Before the first `prepare()`, the engine assigns GPU buffers and uploads values from the CPU. A cache that requires initial values is filled with them before use. A value `prepare()` puts in an empty slot is cleared after that node is recorded, so a cache that must be created in `prepare()` is held in a node member and put in the slot on every `prepare()`.
 
 Only the slots needed for a configuration can be registered. The following code is taken from the constructor of `CacheManager`. It registers the cache slots only when a cache is used (`kvCacheSize > 0`), and creates those `Tensor` objects directly in the constructor.
 
@@ -296,26 +321,26 @@ if (caching)
         config_.headFirst
             ? std::vector<uint32_t>{ Hkv, rows, config_.headDim }
             : std::vector<uint32_t>{ rows, Hkv, config_.headDim };
-    addSlot("K_cache", NodeSlot::Persistent);
-    addSlot("V_cache", NodeSlot::Persistent);
+    addSlot("K_cache");
+    addSlot("V_cache");
     (*this)["K_cache"] = Tensor(shape, config_.kvCacheDtype);
     (*this)["V_cache"] = Tensor(shape, config_.kvCacheDtype);
 }
 ```
 
-An input that is used only when connected is registered unconditionally, and its shape tells whether it is connected. A parameter that is either filled from weights or received from a preceding node is registered as `PersistentOrInput`. The following is an excerpt from `Linear`.
+An input that is used only when connected is registered unconditionally, and its shape tells whether it is connected. A parameter that is either filled from weights or received from a preceding node is registered and checked the same way. The following is an excerpt from `Linear`.
 
 ```cpp
-addSlot("bias", NodeSlot::PersistentOrInput);
-addSlot("scale", NodeSlot::PersistentOrInput);
-addSlot("shift", NodeSlot::Input);
+addSlot("bias");
+addSlot("scale");
+addSlot("shift");
 
 bool hasShift() const { return (*this)["shift"].validShape(); }
 ```
 
 ### 6.2 In-place operation
 
-For in-place operation, set `inPlace` in `Config` to `true` when creating the `Node` in the model. This path uses the same `Tensor` for input and output and writes each result to the location read by `readO()`. The second buffer is left empty because the input is also read from the output buffer. Input and output dtypes must match. Also check whether another `Node` uses the original input values.
+For in-place operation, set `inPlace` in `Config` to `true` when creating the `Node` in the model. This path uses the same `Tensor` for input and output and writes each result to the location read by `readO()`. The second buffer is left empty because the input is also read from the output buffer. The output dtype is the input's, so `oDtype` is not set along with it. Also check whether another `Node` uses the original input values.
 
 ### 6.3 Combining results from multiple threads
 
@@ -350,7 +375,7 @@ The engine reuses recorded GPU commands, so `prepare()` and `run()` are called o
 | Cost | Upload through a staging buffer | Re-record | Wait for completion |
 | What it can hold | Tensors | Small values | Structs, masks, index tables |
 | Suited for | Values that change on every call | Values that rarely change | Values that rarely change, loops that wait for completion at every step |
-| Example | `inTokenIds` in GPT-2 | `Rope::setGridWidth()` | `imageCopy.setIndex()` in Gemma3 |
+| Example | `inTokenIds` in GPT-2 | `Rope::setGridWidth()` | `decoder.setCausalMask()` in Gemma3 |
 
 An **input tensor** is part of the graph, so the engine handles the upload and the reuse of recorded commands. If the shape and buffer stay the same, changing only the values does not trigger a re-record.
 
@@ -371,11 +396,9 @@ A method that changes a setting passed as a specialization constant works the sa
 A **CPU-written buffer** keeps the same binding, so changing its contents does not trigger a re-record. The method that receives the buffer is called before the first call. The GPU may still be reading that buffer, so before writing, wait for the previous inference to complete with the model's `sync()`. During this wait the CPU and GPU cannot work at the same time, so this method is not suited to values that change often. When the code waits anyway to read the result at every step, as in an LLM decode loop, there is almost no extra cost.
 
 ```cpp
-sync();   // The GPU may still be reading the masks and imageIndex.
-uint32_t* rows = imageIndex ? (uint32_t*)imageIndex.map() : nullptr;
-for (uint32_t start : chunkStarts)
-    for (uint32_t t = 0; t < tokensPerImage; ++t)
-        *rows++ = start + t;
+sync();   // The GPU may still be reading the masks.
+vai::writeCausalMask(causalMask, causalBits, blockEnd);
+vai::writeCausalMask(localMask, causalBits, blockEnd, modelCfg.slidingWindow);
 ```
 
 ## 7. Verify supported conditions and repeated runs

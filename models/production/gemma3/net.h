@@ -138,7 +138,7 @@ struct Net : public vai::NeuralNet
 
     eva::Buffer causalMask;
     eva::Buffer localMask;   // causalMask spanning the sliding window, the local blocks'
-    eva::Buffer imageIndex;   // the image tokens' rows in this chunk
+    vai::Tensor imageIndex;   // the image tokens' rows in this chunk, fed as inImageIndex
 
     Net(const vai::NeuralNetConfig& netCfg, const ModelConfig& modelCfg, const RuntimeConfig& runtimeCfg = {})
     : NeuralNet(netCfg)
@@ -179,24 +179,13 @@ struct Net : public vai::NeuralNet
         // clang-format off
         input("inTokenIds") - embedding -   "in0"/imageCopy;
         input("inImages") - visionEncoder - "src"/imageCopy;
+        input("inImageIndex") -           "index"/imageCopy;
         imageCopy - decoder - lmHead - topkSampling - output("nextTokenId");
         // clang-format on
 
         causalMask = vai::createCausalMask(device(), 1);
         localMask = vai::createCausalMask(device(), 1, {}, modelCfg.slidingWindow);
         decoder.setCausalMask(causalMask, localMask);
-
-        if (visionEncoder)
-        {
-            imageIndex = device().createBuffer({
-                .size = MAX_CAUSAL_BLOCKS * visionEncoder->tokensPerImage * sizeof(uint32_t),
-                .usage = eva::BUFFER_USAGE::STORAGE_BUFFER,
-                .reqMemProps =
-                    eva::MEMORY_PROPERTY::DEVICE_LOCAL | eva::MEMORY_PROPERTY::HOST_VISIBLE |
-                    eva::MEMORY_PROPERTY::HOST_COHERENT,
-            });
-            imageCopy.setIndex(imageIndex);
-        }
 
         selectDtypes<"base">();
     }
@@ -287,7 +276,7 @@ struct Net : public vai::NeuralNet
 
                 if (chunkInput.shape()[0] != n)
                     chunkInput = vai::Tensor({ n });
-                chunkInput.setData((const uint32_t*)promptTokenIds.hostData() + off);
+                chunkInput.setRawData((const uint32_t*)promptTokenIds.hostData() + off);
             }
 
             // The blocks the chunk reaches, their ends counted from its start.
@@ -323,17 +312,24 @@ struct Net : public vai::NeuralNet
                 VAI_ASSERT(images.hasHostData() && images.dtype() == vai::Dtype::Fp32);
                 const size_t imageFloats = images.numElements() / imageCount;
                 chunkImages = vai::Tensor({ chunkImageCount, shape[1], shape[2], shape[3] });
-                chunkImages.setData((const float*)images.hostData() + firstImage * imageFloats);
+                chunkImages.setRawData((const float*)images.hostData() + firstImage * imageFloats);
             }
 
-            sync();   // The GPU may still be reading the masks and imageIndex.
+            sync();   // The GPU may still be reading the masks.
             vai::writeCausalMask(causalMask, causalBits, blockEnd);
             vai::writeCausalMask(localMask, causalBits, blockEnd, modelCfg.slidingWindow);
 
-            uint32_t* rows = imageIndex ? (uint32_t*)imageIndex.map() : nullptr;
-            for (uint32_t start : chunkStarts)
-                for (uint32_t t = 0; t < tokensPerImage; ++t)
-                    *rows++ = start + t;
+            if (chunkImageCount > 0)
+            {
+                std::vector<uint32_t> rows(size_t(chunkImageCount) * tokensPerImage);
+                uint32_t* row = rows.data();
+                for (uint32_t start : chunkStarts)
+                    for (uint32_t t = 0; t < tokensPerImage; ++t)
+                        *row++ = start + t;
+                if (!imageIndex.isShapeOf(rows.size()))
+                    imageIndex = vai::Tensor({ uint32_t(rows.size()) });
+                imageIndex << std::move(rows);
+            }
 
             step(chunkImages, chunkInput, producesToken ? nextTokenId : nullptr);
             off = end;
@@ -373,15 +369,18 @@ private:
 
         vai::TensorDict inputs = { { "inTokenIds", inTokenIds } };
         if (inImages.validShape())
+        {
             inputs.emplace("inImages", inImages);
+            inputs.emplace("inImageIndex", imageIndex);
+        }
 
         (*this)(std::move(inputs), std::move(outputs), false);
     }
 };
 
 
-// The constructor picks it. The residual stream outgrows the fp16 range, so its nodes and the
-// branch outputs the post-norms add to it write fp32, whatever oDefaultDtype is.
+// The constructor picks it. The residual stream outgrows the fp16 range, so the embedding and the
+// branch outputs, which the post-norms add to it in place, write fp32, whatever oDefaultDtype is.
 template <>
 inline void Net::tuneDtypes<"base">(vai::DtypeTuner& tune)
 {
@@ -389,11 +388,7 @@ inline void Net::tuneDtypes<"base">(vai::DtypeTuner& tune)
     for (auto& block : decoder.blocks)
     {
         tune(block.mhAttn.projOut.oDtype(), vai::Dtype::Fp32);
-        tune(block.norm2.oDtype(), vai::Dtype::Fp32);
-        if (block.lastRow)
-            tune(block.lastRow->oDtype(), vai::Dtype::Fp32);
         tune(block.ffn.out.oDtype(), vai::Dtype::Fp32);
-        tune(block.norm4.oDtype(), vai::Dtype::Fp32);
     }
 }
 

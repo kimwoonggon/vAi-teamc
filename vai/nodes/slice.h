@@ -56,13 +56,12 @@ inline Slice::Slice(Config config)
 : config_(config)
 {
     VAI_ASSERT(config_.count >= 1);
-    addSlot("out0", NodeSlot::Output);
-    addSlot("in0", NodeSlot::Input);
+    addSlot("out0");
+    addSlot("in0");
 }
 
 inline void Slice::prepare()
 {
-    const Dtype oDtype = (oDtype_ == Dtype::None) ? oDefaultDtype() : oDtype_;
     const Tensor& inTen = (*this)["in0"];
     VAI_ASSERT(inTen.validShape());
 
@@ -84,7 +83,7 @@ inline void Slice::prepare()
     startIdx = uint32_t(start);
 
     // The whole axis is the input itself.
-    skip = (startIdx == 0 && config_.count == axisSize && oDtype == iDtype);
+    skip = (startIdx == 0 && config_.count == axisSize);
     if (skip)
     {
         (*this)["out0"] = inTen;
@@ -109,7 +108,7 @@ inline void Slice::prepare()
             pipeParams = p;
             // clang-format off
             pipe = pipelinePool().request("slice", {
-                eva::constant_id<SPEC_ID_DTYPE_O>(oDtype),   // dtypeO
+                eva::constant_id<SPEC_ID_DTYPE_O>(iDtype),   // dtypeO
                 eva::constant_id<SPEC_ID_DTYPE_I>(iDtype),   // dtypeI
             });
             // clang-format on
@@ -117,13 +116,9 @@ inline void Slice::prepare()
                 descSet = gVaiDestSetPool(pipe.descSetLayout(0));
         }
 
-        (*this)["out0"] = Tensor(outShape, oDtype);
+        (*this)["out0"] = Tensor(outShape, iDtype);
         return;
     }
-
-    // Bytes move as they are on this path, so a declared cast has no kernel to
-    // happen in.
-    VAI_ASSERT(oDtype == iDtype);
 
     Tensor sliced = inTen.view(outShape, inTen.baseOffset() + startIdx * inner);
 
@@ -131,7 +126,7 @@ inline void Slice::prepare()
     if (skip)
         (*this)["out0"] = std::move(sliced);
     else
-        (*this)["out0"] = Tensor(outShape, inTen.dtype());
+        (*this)["out0"] = Tensor(outShape, iDtype);
 }
 
 inline void Slice::run(eva::CommandBuffer cmdBuff)
@@ -151,12 +146,18 @@ inline void Slice::run(eva::CommandBuffer cmdBuff)
             inner, config_.count, axisSize, startIdx, outer * config_.count * inner,
         };
 
+        // One thread per element; workgroups past the x limit fold into y (slice.comp re-linearizes).
+        constexpr uint32_t wgSize = 64;   // = local_size_x of slice
+        const uint32_t groups = CEIL_DIV(constants.total, wgSize);
+        const uint32_t limX = device().maxComputeWorkGroupCount()[0];
+        const uint32_t gy = std::max(1u, CEIL_DIV(groups, limX));
+        const uint32_t gx = CEIL_DIV(groups, gy);
+
         descSet.write({ outBuf, inBuf });
-        cmdBuff
-            .bindPipeline(pipe)
-            .bindDescSets({descSet})
+        cmdBuff.bindPipeline(pipe)
+            .bindDescSets({ descSet })
             .setPushConstants(0, sizeof(constants), &constants)
-            .dispatch2(constants.total)
+            .dispatch(gx, gy)
             .barrier(eva::SYNC_SCOPE::COMPUTE_WRITE / outBuf / eva::SYNC_SCOPE::COMPUTE_READ);
         return;
     }

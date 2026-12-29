@@ -138,9 +138,9 @@ inline TopKSampling::TopKSampling() : TopKSampling(Config()) {}
 inline TopKSampling::TopKSampling(Config config)
 : config_(config)
 {
-    addSlot("out0", NodeSlot::Output);
-    addSlot("in0", NodeSlot::Input);
-    addSlot("cands", NodeSlot::Temporary);   // pass-1 partial top-k, assigned when numGroups > 1
+    addSlot("out0");
+    addSlot("in0");
+    addSlot("cands");   // pass-1 partial top-k, assigned when numGroups > 1
 
     VAI_ASSERT(config_.k >= 1 && config_.k <= maxK);
 
@@ -193,7 +193,7 @@ inline void TopKSampling::prepare()
     // Pass-1 candidates, only when a split happens: [M, G*k] of (valueBits,
     // index) pairs (uvec2 = two 4-byte slots; no integer Dtype yet, fp32 stands in).
     if (pipeParams.numGroups > 1)
-        (*this)["cands"] = Tensor({M, pipeParams.numGroups * k, 2}, Dtype::Fp32);
+        (*this)["cands"] = Tensor({ M, pipeParams.numGroups * k, 2 }, Dtype::Fp32);
 
     // One raw uint32 index per row, under the axes the rows came from.
     std::vector<uint32_t> outShape = inTen.shape();

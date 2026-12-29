@@ -18,13 +18,17 @@ public:
     {
         uint32_t inChannels;
         uint32_t outChannels;
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     } config_;
 
     Focus(uint32_t inChannels, uint32_t outChannels, uint32_t kernelSize = 3u);
     void prepare() override;
     void run(eva::CommandBuffer cmdBuff) override;
+    vai::DtypeKnob& oDtype() { return oDtype_; }
 
 private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
+
     struct Plan
     {
         bool cooperativeMatrix = false;
@@ -70,11 +74,11 @@ inline Focus::Focus(uint32_t inChannels, uint32_t outChannels, uint32_t kernelSi
 {
     VAI_ASSERT(inChannels != 0u && outChannels != 0u);
     VAI_ASSERT(kernelSize == 3u);
-    addSlot("out0", vai::NodeSlot::Output);
-    addSlot("in0", vai::NodeSlot::Input);
-    addSlot("weight", vai::NodeSlot::Persistent);
-    addSlot("scale", vai::NodeSlot::Persistent);
-    addSlot("bias", vai::NodeSlot::Persistent);
+    addSlot("out0");
+    addSlot("in0");
+    addSlot("weight");
+    addSlot("scale");
+    addSlot("bias");
 }
 
 inline vai::node::Workload Focus::makeFocusWorkload() const

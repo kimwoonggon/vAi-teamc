@@ -59,8 +59,8 @@ inline std::pair<vai::Tensor, vai::Tensor> generateAnchors(
     }
     // Broadcast one validity value over each feature row. Binary 0/1 values
     // remain exact in FP16; anchor logits themselves always remain FP32.
-    return { vai::Tensor({ numTokens, 4 }, vai::Dtype::Fp32).setFloats(std::move(anchors)),
-             vai::Tensor({ numTokens, 1 }, maskDtype).setFloats(std::move(validMask)) };
+    return { vai::Tensor({ numTokens, 4 }, vai::Dtype::Fp32) << std::move(anchors),
+             vai::Tensor({ numTokens, 1 }, maskDtype) << std::move(validMask) };
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -83,16 +83,13 @@ struct QuerySelection : public vai::NodeGroup
     vai::node::IndexSelect querySelect, anchorSelect;
 
     QuerySelection(QuerySelectionConfig config)
-    : mask({ .constantIn1 = true })
-    , proj({ .inDim = config.embedDim, .outDim = config.embedDim })
+    : proj({ .inDim = config.embedDim, .outDim = config.embedDim })
     , classHead({ .inDim = config.embedDim, .outDim = config.numClasses })
     , norm({ .eps = config.normEps, .inPlace = true })
     , bbox0({ .inDim = config.embedDim, .outDim = config.embedDim, .actType = vai::ActType::Relu })
     , bbox1({ .inDim = config.embedDim, .outDim = config.embedDim, .actType = vai::ActType::Relu })
     , bbox2({ .inDim = config.embedDim, .outDim = 4 })
     , topk({ .k = config.numQueries })
-    , querySelect({ .indexSlot = true })
-    , anchorSelect({ .constantInput = true, .indexSlot = true })
     {
         auto [anchors, validMask] = generateAnchors(config.featureShapes, proj.oDefaultDtype());
         mask["in1"] = validMask;

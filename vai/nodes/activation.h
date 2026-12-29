@@ -11,8 +11,8 @@ namespace vai::node {
   Input: in0 [any shape]
   Output: activation(in0); optionally in-place
 
-  The inPlace option aliases the output to the input and requires matching input
-  and output dtypes. Otherwise, the output uses separate storage.
+  The inPlace option aliases the output to the input, at its dtype. Otherwise, the
+  output uses separate storage.
 =============================================================================*/
 class Activation : public vai::Node
 {
@@ -29,13 +29,16 @@ public:
     struct Config {
         vai::ActType actType = vai::ActType::None;
         bool inPlace = false;
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     } config_;
 
     Activation(Config config);
     void prepare() override;
     void run(eva::CommandBuffer cmdBuff) override;
+    vai::DtypeKnob& oDtype() { return oDtype_; }
 
 private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
     PipeParams pipeParams;
 };
 
@@ -43,19 +46,18 @@ private:
 inline Activation::Activation(Config config)
 : config_(config)
 {
-    addSlot("out0", NodeSlot::Output);
-    addSlot("in0", NodeSlot::Input);
+    addSlot("out0");
+    addSlot("in0");
 }
 
 inline void Activation::prepare()
 {
-    const Dtype oDtype = (oDtype_ == Dtype::None) ? oDefaultDtype() : oDtype_;
     const Tensor& inTen = (*this)["in0"];
     VAI_ASSERT(inTen.validShape());
 
     const Dtype iDtype = inTen.dtype();
-    if (config_.inPlace)   // in-place reads and writes the same buffer
-        VAI_ASSERT(oDtype == iDtype);
+    VAI_ASSERT(!config_.inPlace || oDtype_ == Dtype::None);   // out0 is in0, at its dtype
+    const Dtype oDtype = config_.inPlace ? iDtype : (oDtype_ == Dtype::None) ? oDefaultDtype() : oDtype_;
 
     const PipeParams p = { .iDtype = iDtype };
     if (!pipe || p != pipeParams)
@@ -73,7 +75,10 @@ inline void Activation::prepare()
             descSet = gVaiDestSetPool(pipe.descSetLayout(0));
     }
 
-    (*this)["out0"] = config_.inPlace ? inTen : Tensor(inTen.shape(), oDtype);
+    if (config_.inPlace)
+        (*this)["out0"] = inTen;
+    else
+        (*this)["out0"] = Tensor(inTen.shape(), oDtype);
 }
 
 inline void Activation::run(eva::CommandBuffer cmdBuff)
@@ -89,11 +94,17 @@ inline void Activation::run(eva::CommandBuffer cmdBuff)
         uint32_t N;
     } constants = { N };
 
-    cmdBuff
-        .bindPipeline(pipe)
-        .bindDescSets({descSet})
+    // One thread per element; workgroups past the x limit fold into y (activation.comp re-linearizes).
+    constexpr uint32_t wgSize = 256;   // = local_size_x of activation
+    const uint32_t groups = CEIL_DIV(N, wgSize);
+    const uint32_t limX = device().maxComputeWorkGroupCount()[0];
+    const uint32_t gy = std::max(1u, CEIL_DIV(groups, limX));
+    const uint32_t gx = CEIL_DIV(groups, gy);
+
+    cmdBuff.bindPipeline(pipe)
+        .bindDescSets({ descSet })
         .setPushConstants(0, sizeof(constants), &constants)
-        .dispatch2(N)
+        .dispatch(gx, gy)
         .barrier(eva::SYNC_SCOPE::COMPUTE_WRITE / outBuf / eva::SYNC_SCOPE::COMPUTE_READ);
 }
 

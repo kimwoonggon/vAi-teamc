@@ -40,14 +40,17 @@ public:
     {
         uint32_t inChannels;
         uint32_t outChannels;
-        uint32_t kernelSize;   // k, the stride as well
+        uint32_t kernelSize;                    // k, the stride as well
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     } config_;
 
     ConvTranspose(Config config);
     void prepare() override;
     void run(eva::CommandBuffer cmdBuff) override;
+    vai::DtypeKnob& oDtype() { return oDtype_; }
 
 private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
     PipeParams pipeParams_;
 };
 
@@ -57,10 +60,10 @@ inline ConvTranspose::ConvTranspose(Config config)
 {
     VAI_ASSERT(config_.inChannels >= 1u && config_.outChannels >= 1u && config_.kernelSize >= 1u);
 
-    addSlot("out0", vai::NodeSlot::Output);
-    addSlot("in0", vai::NodeSlot::Input);
-    addSlot("weight", vai::NodeSlot::Persistent);
-    addSlot("bias", vai::NodeSlot::Persistent);
+    addSlot("out0");
+    addSlot("in0");
+    addSlot("weight");
+    addSlot("bias");
 }
 
 inline void ConvTranspose::prepare()

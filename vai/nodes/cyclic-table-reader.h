@@ -30,16 +30,19 @@ public:
     };
 
     struct Config {
-        uint32_t numRows;   // number of rows in the table
+        uint32_t numRows;                       // number of rows in the table
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     } config_;
 
     CyclicTableReader(Config config);
     void prepare() override;
     void run(eva::CommandBuffer cmdBuff) override;
+    vai::DtypeKnob& oDtype() { return oDtype_; }
 
     void rewind() { *(uint32_t*)workgroupCounterBuffer.map() = 0; }
 
 private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
     PipeParams pipeParams;
 };
 
@@ -47,9 +50,9 @@ private:
 inline CyclicTableReader::CyclicTableReader(Config config)
 : config_(config)
 {
-    addSlot("out0", NodeSlot::Output);
-    addSlot("in0", NodeSlot::Input);
-    addSlot("table", NodeSlot::Persistent);
+    addSlot("out0");
+    addSlot("in0");
+    addSlot("table");
 
     VAI_ASSERT(config_.numRows >= 1);
 
@@ -86,7 +89,7 @@ inline void CyclicTableReader::prepare()
             descSet = gVaiDestSetPool(pipe.descSetLayout(0));
     }
 
-    (*this)["out0"] = Tensor(std::move(rowShape), oDtype);
+    (*this)["out0"] = Tensor(rowShape, oDtype);
 }
 
 inline void CyclicTableReader::run(eva::CommandBuffer cmdBuff)

@@ -16,11 +16,20 @@
 | 슬롯 이름 | 그래프에서 연결할 입력과 출력 | 입력 `in0`, 출력 `out0` |
 | 형상 | 각 축의 의미와 지원 크기 | 입력과 출력의 형상이 같음 |
 | dtype | 지원하는 입력과 출력의 저장 형식 | FP32와 FP16 |
-| 설정 | `Node`를 만들 때 정할 값 | 활성화 함수 `actType`, 제자리 연산 `inPlace` |
+| 설정 | `Node`를 만들 때 정할 값 | 활성화 함수 `actType`, 제자리 연산 `inPlace`, 출력 dtype `oDtype` |
 
 축 수, 차원 크기, 정렬 조건에 제한이 있으면 함께 적습니다. 예를 들어 마지막 차원만 정규화하는 연산은 그 축과 가중치의 크기를 명시합니다.
 
-설정은 `Node`를 만들 때 정합니다. 실제 입력의 형상과 `dtype`은 `prepare()`에서 읽습니다. 출력 `dtype`은 `Node`의 설정에 두지 않습니다. `prepare()`에서 `oDefaultDtype()`으로 모델의 기본 출력 `dtype`을 가져와 사용합니다. 특정 `Node`의 출력만 다른 `dtype`으로 내야 하면 모델이 `tuneDtypes<Name>()`에서 `tune(node.oDtype(), dtype)`으로 지정하고, `Node`는 그 값을 `oDtype_`으로 읽습니다. 가중치의 `dtype`도 설정이 아니라 슬롯에 들어온 `Tensor`에서 읽습니다.
+설정은 `Node`를 만들 때 정합니다. 실제 입력의 형상과 `dtype`은 `prepare()`에서 읽습니다. 가중치의 `dtype`은 설정이 아니라 슬롯에 들어온 `Tensor`에서 읽습니다.
+
+출력 `dtype`은 `Node`의 종류에 따라 정해집니다.
+
+| `Node` | 출력 `dtype` |
+|---|---|
+| 값을 계산하는 `Node` | 설정의 `oDtype`. 정하지 않으면 모델의 기본 출력 `dtype`인 `oDefaultDtype()` |
+| 값을 옮기기만 하는 `Node`, 제자리 연산 | 입력의 `dtype`. `Permute`는 설정의 `oDtype`으로 바꿀 수 있음 |
+
+값을 계산하는 `Node`의 출력 `dtype`은 모델이 `tuneDtypes<Name>()`에서 `tune(node.oDtype(), dtype)`으로도 정할 수 있고, 이 값이 설정보다 우선합니다. `Node`는 정해진 값을 `oDtype_`으로 읽습니다.
 
 다음 코드는 ReLU를 선택한 `Node`를 모델의 멤버로 선언하는 작성 예시입니다. `inPlace`는 기본값인 `false`를 사용하도록 했습니다.
 ```cpp
@@ -51,13 +60,16 @@ public:
     struct Config {
         vai::ActType actType = vai::ActType::None;
         bool inPlace = false;
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     } config_;
 
     Activation(Config config);
     void prepare() override;
     void run(eva::CommandBuffer cmdBuff) override;
+    vai::DtypeKnob& oDtype() { return oDtype_; }
 
 private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
     PipeParams pipeParams;
 };
 
@@ -65,12 +77,12 @@ private:
 inline Activation::Activation(Config config)
 : config_(config)
 {
-    addSlot("out0", NodeSlot::Output);
-    addSlot("in0", NodeSlot::Input);
+    addSlot("out0");
+    addSlot("in0");
 }
 ```
 
-생성자는 설정을 보관하고 슬롯을 등록합니다. 슬롯 종류의 의미는 [노드: 슬롯과 텐서](../03-usage/node.md#1-슬롯과-텐서)에 있습니다. ReLU 기본 경로에는 `in0`과 `out0`이 필요합니다.
+생성자는 설정을 보관하고 슬롯을 이름으로 등록합니다. 슬롯의 역할은 [노드: 슬롯과 텐서](../03-usage/node.md#1-슬롯과-텐서)에 있습니다. ReLU 기본 경로에는 `in0`과 `out0`이 필요합니다.
 
 <a id="3-커널에서-값-계산하기"></a>
 
@@ -133,13 +145,12 @@ void main()
 ```cpp
 inline void Activation::prepare()
 {
-    const Dtype oDtype = (oDtype_ == Dtype::None) ? oDefaultDtype() : oDtype_;
     const Tensor& inTen = (*this)["in0"];
     VAI_ASSERT(inTen.validShape());
 
     const Dtype iDtype = inTen.dtype();
-    if (config_.inPlace)   // in-place reads and writes the same buffer
-        VAI_ASSERT(oDtype == iDtype);
+    VAI_ASSERT(!config_.inPlace || oDtype_ == Dtype::None);   // out0 is in0, at its dtype
+    const Dtype oDtype = config_.inPlace ? iDtype : (oDtype_ == Dtype::None) ? oDefaultDtype() : oDtype_;
 
     const PipeParams p = { .iDtype = iDtype };
     if (!pipe || p != pipeParams)
@@ -155,11 +166,25 @@ inline void Activation::prepare()
             descSet = gVaiDestSetPool(pipe.descSetLayout(0));
     }
 
-    (*this)["out0"] = config_.inPlace ? inTen : Tensor(inTen.shape(), oDtype);
+    if (config_.inPlace)
+        (*this)["out0"] = inTen;
+    else
+        (*this)["out0"] = Tensor(inTen.shape(), oDtype);
 }
 ```
 
-`(*this)["in0"]`으로 입력을 읽고, `out0`에 출력 형상과 dtype을 지정합니다. 엔진은 출력과 임시 텐서에 GPU 버퍼를 배정한 뒤 `run()`을 호출하므로 새 출력의 버퍼는 `run()`에서 사용합니다.
+`(*this)["in0"]`으로 입력을 읽고, `out0`에 출력 형상과 dtype을 지정합니다. 엔진은 모든 노드의 `prepare()`를 호출한 뒤에 노드마다 GPU 버퍼를 배정하고 `run()`을 호출하므로, 입력과 출력의 버퍼는 `run()`에서 사용합니다.
+
+`prepare()`는 슬롯에 텐서를 대입합니다.
+
+| 대입하는 텐서 | 쓰는 경우 |
+|---|---|
+| `Tensor(형상, dtype)` | 새 출력과 작업 공간. 버퍼는 엔진이 배정합니다 |
+| 이미 있는 텐서 | 그대로, 또는 형상이나 오프셋만 바꿔 넘길 때 |
+
+앞 노드에 연결된 입력 슬롯은 바꾸지 않습니다. 연결된 슬롯은 텐서 하나를 공유하므로 같은 값을 읽는 다른 노드의 입력까지 바뀝니다.
+
+기록을 시작할 때 비어 있던 슬롯은 그 값을 마지막으로 쓰는 노드의 기록 뒤 비워집니다. 값이 있던 슬롯은 남으므로, 가중치를 재배치한 것으로 바꿀 때도 `(*this)["weight"] = packed`처럼 대입합니다.
 
 파이프라인은 커널과 특수화 설정을 묶은 GPU 실행 객체입니다. `pipelinePool().request()`에 커널 이름과 특수화 상수를 전달합니다. 같은 요청의 파이프라인은 풀에서 재사용합니다. 커널 이름은 확장자를 뺀 파일 이름입니다. 예를 들어 `activation.comp`는 `"activation"`으로 요청합니다. 이 형태는 vAi에 포함된 커널을 찾습니다. 직접 작성한 커널은 컴파일된 `.spv` 파일이 있는 폴더를 첫 인자로 함께 넘깁니다(`pipelinePool().request(폴더, "커널 이름", {...})`).
 
@@ -283,7 +308,7 @@ const float* result = y.getData<float>();
 
 ### 6.1 가중치, 캐시와 조건부 슬롯
 
-용도가 `Persistent`인 `Tensor`는 생성자나 가중치 로더에서 형상과 dtype을 정합니다. 엔진은 첫 `prepare()` 전에 GPU 버퍼를 배정하고 CPU에 있는 값을 업로드합니다. 초기값이 필요한 캐시는 사용 전에 그 값을 채웁니다.
+기록 사이에 유지할 `Tensor`(가중치, 캐시)는 생성자나 가중치 로더에서 형상과 dtype을 정합니다. 엔진은 첫 `prepare()` 전에 GPU 버퍼를 배정하고 CPU에 있는 값을 업로드합니다. 초기값이 필요한 캐시는 사용 전에 그 값을 채웁니다. `prepare()`가 빈 슬롯에 넣은 값은 그 노드의 기록 뒤 비워지므로, `prepare()`에서 만들어야 하는 캐시는 노드 멤버에 두고 `prepare()`마다 슬롯에 넣습니다.
 
 설정에 따라 필요한 슬롯만 등록할 수 있습니다. 다음은 `CacheManager`의 생성자에서 발췌한 코드입니다. 캐시를 쓸 때(`kvCacheSize > 0`)만 캐시 슬롯을 등록하고, 그 `Tensor`를 생성자에서 직접 만듭니다.
 
@@ -296,26 +321,26 @@ if (caching)
         config_.headFirst
             ? std::vector<uint32_t>{ Hkv, rows, config_.headDim }
             : std::vector<uint32_t>{ rows, Hkv, config_.headDim };
-    addSlot("K_cache", NodeSlot::Persistent);
-    addSlot("V_cache", NodeSlot::Persistent);
+    addSlot("K_cache");
+    addSlot("V_cache");
     (*this)["K_cache"] = Tensor(shape, config_.kvCacheDtype);
     (*this)["V_cache"] = Tensor(shape, config_.kvCacheDtype);
 }
 ```
 
-연결했을 때만 쓰는 입력은 조건 없이 등록하고, 값의 형상으로 연결 여부를 확인합니다. 가중치로 채우거나 앞 노드에서 받을 파라미터는 `PersistentOrInput`으로 등록합니다. 다음은 `Linear`의 발췌입니다.
+연결했을 때만 쓰는 입력은 조건 없이 등록하고, 값의 형상으로 연결 여부를 확인합니다. 가중치로 채우거나 앞 노드에서 받을 파라미터도 같은 방식으로 등록하고 확인합니다. 다음은 `Linear`의 발췌입니다.
 
 ```cpp
-addSlot("bias", NodeSlot::PersistentOrInput);
-addSlot("scale", NodeSlot::PersistentOrInput);
-addSlot("shift", NodeSlot::Input);
+addSlot("bias");
+addSlot("scale");
+addSlot("shift");
 
 bool hasShift() const { return (*this)["shift"].validShape(); }
 ```
 
 ### 6.2 제자리 연산
 
-제자리 연산이 필요하면 모델에서 `Node`를 생성할 때 `Config`의 `inPlace`를 `true`로 지정합니다. 이 경로는 입력과 출력에 같은 `Tensor`를 사용하고 `readO()`로 읽은 위치에 결과를 씁니다. 입력도 출력 버퍼에서 읽으므로 두 번째 버퍼는 비워 둡니다. 입력과 출력 dtype이 같아야 합니다. 또한 다른 `Node`가 원래 입력값을 사용하는지도 확인합니다.
+제자리 연산이 필요하면 모델에서 `Node`를 생성할 때 `Config`의 `inPlace`를 `true`로 지정합니다. 이 경로는 입력과 출력에 같은 `Tensor`를 사용하고 `readO()`로 읽은 위치에 결과를 씁니다. 입력도 출력 버퍼에서 읽으므로 두 번째 버퍼는 비워 둡니다. 출력 dtype은 입력의 dtype이므로 `oDtype`을 함께 지정하지 않습니다. 또한 다른 `Node`가 원래 입력값을 사용하는지도 확인합니다.
 
 ### 6.3 여러 스레드의 결과 합산
 
@@ -352,7 +377,7 @@ GLSL의 `barrier()`는 같은 워크그룹의 스레드를 동기화합니다. [
 | 비용 | 스테이징 버퍼(staging buffer)를 거치는 업로드 | 재기록 | 완료 대기 |
 | 담을 수 있는 것 | 텐서 | 작은 값 | 구조체, 마스크, 인덱스 표 |
 | 알맞은 경우 | 매 호출 바뀌는 값 | 잘 바뀌지 않는 값 | 잘 바뀌지 않는 값, 매 단계 완료를 기다리는 루프 |
-| 예 | GPT-2의 `inTokenIds` | `Rope::setGridWidth()` | Gemma3의 `imageCopy.setIndex()` |
+| 예 | GPT-2의 `inTokenIds` | `Rope::setGridWidth()` | Gemma3의 `decoder.setCausalMask()` |
 
 **입력 텐서**는 그래프의 일부라 엔진이 업로드와 기록 재사용을 처리합니다. 형상과 버퍼가 그대로면 값만 바꿔도 다시 기록하지 않습니다.
 
@@ -373,11 +398,9 @@ inline void Rope::setGridWidth(uint32_t width)
 **CPU가 쓰는 버퍼**는 바인딩이 그대로이므로 내용을 바꿔도 다시 기록하지 않습니다. 버퍼를 받는 메서드는 첫 호출 전에 부릅니다. GPU가 그 버퍼를 아직 읽고 있을 수 있으므로 쓰기 전에 모델의 `sync()`로 이전 추론의 완료를 기다립니다. 이 대기 동안 CPU와 GPU가 함께 일하지 못하므로 자주 바뀌는 값에는 맞지 않습니다. LLM 디코드 루프처럼 매 단계 결과를 읽느라 어차피 기다리는 경우에는 추가 비용이 거의 없습니다.
 
 ```cpp
-sync();   // The GPU may still be reading the masks and imageIndex.
-uint32_t* rows = imageIndex ? (uint32_t*)imageIndex.map() : nullptr;
-for (uint32_t start : chunkStarts)
-    for (uint32_t t = 0; t < tokensPerImage; ++t)
-        *rows++ = start + t;
+sync();   // The GPU may still be reading the masks.
+vai::writeCausalMask(causalMask, causalBits, blockEnd);
+vai::writeCausalMask(localMask, causalBits, blockEnd, modelCfg.slidingWindow);
 ```
 
 <a id="6-결과-확인하기"></a>

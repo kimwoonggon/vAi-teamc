@@ -20,7 +20,7 @@ gemma3::Net net({
 
 ### NeuralNetConfig
 
-Gemma 3는 기본값을 그대로 쓰고, 로더가 각 norm의 파라미터만 fp32로 읽습니다. 잔차 스트림에 놓인 노드(`embedding`, 블록마다 `mhAttn.projOut`, `norm2`, `ffn.out`, `norm4`, 마지막 블록의 `lastRow`)의 출력은 `oDefaultDtype`과 상관없이 fp32로 고정합니다. 스트림의 값이 fp16 범위(65504)를 넘기 때문입니다.
+Gemma 3는 기본값을 그대로 쓰고, 로더가 각 norm의 파라미터만 fp32로 읽습니다. 잔차 스트림의 값을 계산하는 노드(`embedding`, 블록마다 `mhAttn.projOut`, `ffn.out`)의 출력은 `oDefaultDtype`과 상관없이 fp32로 고정합니다. 스트림의 값이 fp16 범위(65504)를 넘기 때문입니다. 그 결과를 스트림에 더하는 `norm2`와 `norm4`는 제자리 연산이므로 같은 fp32로 씁니다.
 
 ### ModelConfig
 
@@ -65,10 +65,11 @@ vAi에서 모델은 노드를 `-`로 이어 만든 DAG입니다.
 ```cpp
 input("inTokenIds") - embedding -                           "in0"/imageCopy;
 input("inImages") - visionEncoder - projector - imageRows - "src"/imageCopy;
+input("inImageIndex") -                                     "index"/imageCopy;
 imageCopy - decoder - lmHead - topkSampling - output("nextTokenId");
 ```
 
-`visionEncoder`와 `projector`는 4B와 12B에서만 생기는 `optional` 멤버입니다. `imageRows`(`Reshape`)가 이미지 토큰을 `[B, 256, D]`에서 `[B * 256, D]`로 펴고, `imageCopy`(`IndexCopy`)가 이를 프롬프트에서 `<image_soft_token>` 자리표시자가 있는 행 위에 덮어씁니다. 이미지가 없는 스텝에서는 임베딩을 그대로 넘깁니다. `embedding`은 출력에 `sqrt(D)`를 곱하고, `lmHead`는 임베딩 가중치를 함께 씁니다.
+`visionEncoder`와 `projector`는 4B와 12B에서만 생기는 `optional` 멤버입니다. `imageRows`(`Reshape`)가 이미지 토큰을 `[B, 256, D]`에서 `[B * 256, D]`로 펴고, `imageCopy`(`IndexCopy`)가 이를 프롬프트에서 `<image_soft_token>` 자리표시자가 있는 행 위에 덮어씁니다. 덮어쓸 행 번호는 청크마다 바뀌므로 `inImageIndex` 입력으로 받습니다. 이미지가 없는 스텝에서는 임베딩을 그대로 넘깁니다. `embedding`은 출력에 `sqrt(D)`를 곱하고, `lmHead`는 임베딩 가중치를 함께 씁니다.
 
 `decoder`는 Gemma 3 전용 [`Transformer`](../../../models/production/gemma3/groups/transformer.h) 그룹입니다. 블록을 차례로 잇고 마지막에 `finalNorm`을 둡니다.
 

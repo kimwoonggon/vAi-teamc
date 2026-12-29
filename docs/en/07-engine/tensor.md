@@ -78,7 +78,7 @@ A ring of `kInputUploadRing` (3) upload command buffers is used in rotation. Sta
 
 ### 4.2 Weights
 
-`NeuralNet::uploadModelParams()` processes each `Tensor` that has a Shape and no Device buffer, among the slots of the sorted nodes whose `type()` is `Persistent` (including unconnected `PersistentOrInput` slots).
+`NeuralNet::uploadModelParams()` processes each `Tensor` in the sorted nodes' slots that has a Shape and no Device buffer. What meets this condition is the values the loader or a setter put in from outside.
 
 1. Obtain a buffer of the exact size with `requestBuffer(STORAGE | TRANSFER_DST, DEVICE_LOCAL, bytes, bytes)`.
 2. If there is Host data, record the transfer with `TensorUploader::upload()`, then clear the Host data and release its capacity with `clearHostData(true)`.
@@ -113,13 +113,13 @@ When values are set and transferred depends on what the tensor is used for.
 ```text
 Create Host data from a checkpoint
   -> Host-only operations if needed
-  -> Assign to a Persistent slot
+  -> Assign to a node slot
   -> Obtain a Device buffer and transfer in uploadModelParams() on the first run
   -> Remove Host data
   -> Keep the Device buffer
 ```
 
-`Persistent` slots are not reset after command recording, so the Device buffer stays in use while references to the `TensorData` remain.
+Values set from outside are not reset after command recording, so the Device buffer stays in use while references to the `TensorData` remain.
 
 ### 6.2 Inputs
 
@@ -138,20 +138,22 @@ If the Shape, Device buffer, and Offset stay the same, the command buffer can be
 ```text
 Determine the output Shape in Node::prepare()
   -> Obtain a Device buffer from BufferPool in recordCommands()
-  -> Pass the same TensorData to the next node's input slot
   -> Record GPU commands
-  -> Reset handles in slots other than Persistent
+  -> Connected nodes read the same Tensor
+  -> Reset the Tensor after the last node that uses it is recorded
   -> Return the buffer when the last reference is released
 ```
 
-If an `Output` or `Temporary` slot has no Device buffer, one is obtained with `requestBuffer(STORAGE | TRANSFER_SRC | TRANSFER_DST, DEVICE_LOCAL, bytes, bytes * 2.5)`. `Temporary` slots without a Shape are skipped. Right after a node's `run(cmd)` is recorded, that node's slots other than `persistent` are cleared, so a returned buffer can be handed again to a later node in the same recording.
+A tensor that `prepare()` gave a Shape but that has no buffer gets one with `requestBuffer(STORAGE | TRANSFER_SRC | TRANSFER_DST, DEVICE_LOCAL, bytes, bytes * 2.5)`. A tensor is cleared right after the `run(cmd)` of the last node that uses it is recorded, so a returned buffer can be handed again to a later node in the same recording.
 
 ### 6.4 Final outputs
 
-Before getting a new buffer, an output slot connected to an output boundary checks the output `Tensor` passed by the user. If that `Tensor` has a Device buffer, an Offset of 0, the same Dtype, and sufficient size, its `TensorData` is used as is. So passing the same output `Tensor` in repeated calls overwrites the result in the same buffer.
+When `prepare()` has finished on every node, the result's `TensorData` borrows the Device buffer of the output `Tensor` passed by the user. The node that makes the result writes there directly, even if a node that passes on its input's `TensorData`, such as `Flatten`, comes before the output. If the Dtype differs, the Offset of the passed `Tensor` is not 0, or the result does not fit in the buffer, a new buffer comes from the pool. So passing the same output `Tensor` in repeated calls overwrites the result in the same buffer.
+
+A borrowed buffer is not returned to the pool. When recording ends, `cachedOutput_` points to the user's `TensorData`, which owns the buffer.
 
 ```text
-OutputNode::run() keeps the result in cachedOutput_
+OutputNode::prepare() keeps the result in cachedOutput_
   -> operator() assigns the handle to the user's output Tensor after submission
         ├─ Use on CPU: downloadToHost() / getData<T>()
         └─ Use on GPU: pass the same Device buffer as the next input

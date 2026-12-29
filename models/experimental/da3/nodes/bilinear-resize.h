@@ -32,13 +32,16 @@ public:
     {
         uint32_t outHeight;
         uint32_t outWidth;
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     } config_;
 
     BilinearResize(Config config);
     void prepare() override;
     void run(eva::CommandBuffer cmdBuff) override;
+    vai::DtypeKnob& oDtype() { return oDtype_; }
 
 private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
     PipeParams pipeParams_;
 };
 
@@ -48,8 +51,8 @@ inline BilinearResize::BilinearResize(Config config)
 {
     VAI_ASSERT(config_.outHeight >= 1u && config_.outWidth >= 1u);
 
-    addSlot("out0", vai::NodeSlot::Output);
-    addSlot("in0", vai::NodeSlot::Input);
+    addSlot("out0");
+    addSlot("in0");
 }
 
 inline void BilinearResize::prepare()

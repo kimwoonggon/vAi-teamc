@@ -57,16 +57,16 @@ inline UvPosEmbed::UvPosEmbed(Config config)
     VAI_ASSERT(config_.channels >= 4 && config_.channels % 4 == 0);
     VAI_ASSERT(config_.imageHeight >= 1 && config_.imageWidth >= 1);
 
-    addSlot("out0", vai::NodeSlot::Output);
-    addSlot("in0", vai::NodeSlot::Input);
-    addSlot("freqs", vai::NodeSlot::Persistent);
+    addSlot("out0");
+    addSlot("in0");
+    addSlot("freqs");
 
     // In fp32, as make_sincos_pos_embed takes them.
     const uint32_t q = config_.channels / 4;
     std::vector<float> freqs(q);
     for (uint32_t k = 0; k < q; ++k)
         freqs[k] = 1.0f / std::pow(100.0f, float(k) / float(q));
-    (*this)["freqs"] = vai::Tensor({ q }, vai::Dtype::Fp32).setFloats(std::move(freqs));
+    (*this)["freqs"] = vai::Tensor({ q }, vai::Dtype::Fp32) << std::move(freqs);
 }
 
 inline void UvPosEmbed::prepare()

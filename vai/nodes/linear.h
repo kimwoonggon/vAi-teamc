@@ -354,6 +354,7 @@ public:
         // reduce pass does. Takes no shift or scale.
         bool glu = false;
 
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     } config_;
 
     Linear(Config config);
@@ -366,6 +367,7 @@ public:
     // The graph wires "shift"; fixed once the net is built.
     bool hasShift() const { return (*this)["shift"].validShape(); }
 
+    vai::DtypeKnob& oDtype() { return oDtype_; }
     vai::DtypeKnob& accDtype() { return accDtype_; }
 
 #ifndef VAI_NO_XE3_TUNE
@@ -387,6 +389,7 @@ public:
     void setStoreInKernel(bool allowed) { storeAllowed_ = allowed; }
 
 private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
     vai::DtypeKnob accDtype_{ vai::Dtype::Fp16 };   // the sums
 
     // N positions per slab workgroup for the current shape.
@@ -3207,17 +3210,17 @@ inline uint32_t selectLinearSlabWgSize(
 inline Linear::Linear(Config config)
 : config_(config)
 {
-    addSlot("out0", NodeSlot::Output);
-    addSlot("in0", NodeSlot::Input);
-    addSlot("weight", NodeSlot::Persistent);
-    addSlot("partial", NodeSlot::Temporary);    // assigned only when the reduce pass runs
-    addSlot("inputF16", NodeSlot::Temporary);   // assigned only when Xe3 casts an fp32 I (xe3CastInput_)
+    addSlot("out0");
+    addSlot("in0");
+    addSlot("weight");
+    addSlot("partial");    // assigned only when the reduce pass runs
+    addSlot("inputF16");   // assigned only when Xe3 casts an fp32 I (xe3CastInput_)
 
-    addSlot("bias", NodeSlot::PersistentOrInput);
-    addSlot("scale", NodeSlot::PersistentOrInput);
-    addSlot("shift", NodeSlot::Input);
+    addSlot("bias");
+    addSlot("scale");
+    addSlot("shift");
 
-    addSlot("inQuant", NodeSlot::Temporary);   // in0 as Qint8 [M, K], assigned only when an integer kernel runs
+    addSlot("inQuant");   // in0 as Qint8 [M, K], assigned only when an integer kernel runs
 }
 
 inline uint32_t Linear::slabWgN(uint32_t M)
@@ -3271,7 +3274,7 @@ inline void Linear::packWeightIntel()
         .end();
     device().queue() << cmd << eva::waiting;
 
-    wTen = packed;
+    (*this)["weight"] = packed;
 }
 
 // The layout the "weight" slot holds, by its shape (see WeightLayout).

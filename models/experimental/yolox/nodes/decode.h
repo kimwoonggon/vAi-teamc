@@ -30,13 +30,16 @@ public:
     {
         uint32_t imageSize = 640;
         uint32_t numClasses = 80;
+        vai::Dtype oDtype = vai::Dtype::None;   // None: the net's oDefaultDtype
     } config_;
 
     Decode(Config config);
     void prepare() override;
     void run(eva::CommandBuffer cmdBuff) override;
+    vai::DtypeKnob& oDtype() { return oDtype_; }
 
 private:
+    vai::DtypeKnob oDtype_{ config_.oDtype };
     PipeParams pipeParams_;
 };
 
@@ -46,11 +49,11 @@ inline Decode::Decode(Config config)
     VAI_ASSERT(config_.imageSize >= 32u && (config_.imageSize % 32u) == 0u);
     VAI_ASSERT(config_.numClasses > 0u);
 
-    addSlot("out0", vai::NodeSlot::Output);
+    addSlot("out0");
     for (const char* scale : { "p3", "p4", "p5" })
     {
-        addSlot(std::string("regobj_") + scale, vai::NodeSlot::Input);
-        addSlot(std::string("cls_") + scale, vai::NodeSlot::Input);
+        addSlot(std::string("regobj_") + scale);
+        addSlot(std::string("cls_") + scale);
     }
 }
 
